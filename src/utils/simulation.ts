@@ -17,6 +17,7 @@ import type {
   NearbyBusMatch,
   OperatorCode,
   ReliabilityMetrics,
+  ServiceKind,
   SponsorLivery,
   TimelineStopStatus,
 } from '../types/bus';
@@ -93,13 +94,20 @@ function getRouteGeometry(routeId: string): RouteGeometryLike | undefined {
   return CORRIDOR_BY_ID[routeId] ?? CITY_ROUTE_BY_ID[routeId];
 }
 
-export const DEFAULT_SPONSOR_BASE_BID = 2500;
+export const INTERCITY_SPONSOR_BASE_BID = 500;
+export const CITY_SPONSOR_BASE_BID = 100;
+export const DEFAULT_SPONSOR_BASE_BID = INTERCITY_SPONSOR_BASE_BID;
 export const SPONSOR_BID_INCREMENT = 500;
+
+export function getSponsorBaseBid(busOrKind: Pick<BusState, 'serviceKind'> | ServiceKind): number {
+  const kind = typeof busOrKind === 'string' ? busOrKind : busOrKind.serviceKind;
+  return kind === 'city' ? CITY_SPONSOR_BASE_BID : INTERCITY_SPONSOR_BASE_BID;
+}
 
 export function getMinimumNextBid(bus: BusState): number {
   return bus.sponsor?.bidAmount
     ? bus.sponsor.bidAmount + SPONSOR_BID_INCREMENT
-    : DEFAULT_SPONSOR_BASE_BID;
+    : getSponsorBaseBid(bus);
 }
 
 /** Visual simulation multiplier so movement is clearly readable on a live radar map */

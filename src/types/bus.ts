@@ -178,6 +178,8 @@ export interface SponsorLivery {
   bidCount?: number;
   /** Previous holder brand name when outbid */
   previousBrand?: string;
+  /** Verified Razorpay payment reference when paid live */
+  paymentId?: string;
 }
 
 export interface AdBidEvent {
@@ -193,6 +195,7 @@ export interface AdBidEvent {
   bidAmount: number;
   timestamp: number;
   action: 'claim' | 'outbid';
+  paymentId?: string;
 }
 
 export interface AdMarketResponse {
@@ -200,7 +203,9 @@ export interface AdMarketResponse {
   totalOwnedBuses: number;
   totalMarketValueInr: number;
   baseBidInr: number;
+  cityBaseBidInr?: number;
   bidIncrementInr: number;
+  paymentsEnabled?: boolean;
   sponsorships: Record<string, SponsorLivery>;
   history: AdBidEvent[];
 }

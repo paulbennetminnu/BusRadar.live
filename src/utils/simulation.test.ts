@@ -9,8 +9,10 @@ import {
   interpolateAlongPolyline,
 } from './geo';
 import {
+  CITY_SPONSOR_BASE_BID,
   CORRIDOR_BY_ID,
   DEFAULT_SPONSOR_BASE_BID,
+  INTERCITY_SPONSOR_BASE_BID,
   advanceBusPosition,
   applyRiderCheckIn,
   applySponsorLivery,
@@ -22,6 +24,7 @@ import {
   filterBuses,
   findNearbyBuses,
   getMinimumNextBid,
+  getSponsorBaseBid,
   mergeLiveFeedData,
 } from './simulation';
 
@@ -206,23 +209,49 @@ test('applyRiderCheckIn upgrades schedule_estimated bus to rider_confirmed', () 
   assert.equal(second.checkInCount, checkedIn.checkInCount);
 });
 
-test('applySponsorLivery and Outbid bid math work cleanly', () => {
-  const fleet = createInitialFleet();
-  const target = fleet[0];
-  assert.equal(getMinimumNextBid(target), DEFAULT_SPONSOR_BASE_BID);
+test('applySponsorLivery and Outbid bid math work cleanly for intercity (₹500) and city (₹100) buses', () => {
+  const intercityFleet = createInitialFleet();
+  const cityFleet = createCityFleet();
+  const intercityBus = intercityFleet[0];
+  const cityBus = cityFleet[0];
 
-  const wrapped = applySponsorLivery(target, {
+  assert.equal(INTERCITY_SPONSOR_BASE_BID, 500);
+  assert.equal(CITY_SPONSOR_BASE_BID, 100);
+  assert.equal(DEFAULT_SPONSOR_BASE_BID, 500);
+  assert.equal(getSponsorBaseBid(intercityBus), 500);
+  assert.equal(getSponsorBaseBid(cityBus), 100);
+  assert.equal(getMinimumNextBid(intercityBus), 500);
+  assert.equal(getMinimumNextBid(cityBus), 100);
+
+  const cityWrapped = applySponsorLivery(cityBus, {
+    brandName: 'Metro Chai',
+    tagline: 'Hot filter coffee at every stop',
+    color: '#06b6d4',
+    bidAmount: 100,
+  });
+  assert.equal(getMinimumNextBid(cityWrapped), 600);
+
+  const wrapped = applySponsorLivery(intercityBus, {
     brandName: 'Coastal Chai',
     tagline: 'Hot masala chai along NH-16',
     color: '#22d3ee',
-    bidAmount: 3000,
+    bidAmount: 500,
   });
   assert.equal(wrapped.sponsor?.brandName, 'Coastal Chai');
-  assert.equal(getMinimumNextBid(wrapped), 3500);
+  assert.equal(getMinimumNextBid(wrapped), 1000);
   assert.ok(wrapped.liveryUpdatedAt);
+
+  const outbid = applySponsorLivery(wrapped, {
+    brandName: 'Deccan Brew',
+    tagline: 'Fresh brew on NH-16',
+    color: '#f59e0b',
+    bidAmount: 3000,
+  });
+  assert.equal(getMinimumNextBid(outbid), 3500);
 
   const cleared = applySponsorLivery(wrapped, null);
   assert.equal(cleared.sponsor, null);
+  assert.equal(getMinimumNextBid(cleared), 500);
 });
 
 test('findNearbyBuses and buildStopTimeline return sorted ETA results', () => {

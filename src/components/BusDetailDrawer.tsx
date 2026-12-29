@@ -26,6 +26,7 @@ import {
   getBusEndpoints,
   getCityRouteBadge,
   getMinimumNextBid,
+  getSponsorBaseBid,
 } from '../utils/simulation';
 import { SourceBadge } from './SourceBadge';
 
@@ -33,6 +34,7 @@ const liveRouteClientCache = new Map<string, LiveRouteInfoResponse>();
 
 interface BusDetailDrawerProps {
   bus: BusState;
+  paymentsEnabled?: boolean;
   onClose: () => void;
   onFocusBus: (bus: BusState) => void;
   onOpen3DView: (bus: BusState) => void;
@@ -41,7 +43,7 @@ interface BusDetailDrawerProps {
     targetBusId: string,
     livery: Omit<SponsorLivery, 'appliedAt'>,
     scope: 'bus' | 'corridor'
-  ) => Promise<boolean> | void;
+  ) => Promise<boolean | string> | void;
 }
 
 const SWATCH_COLORS = ['#f43f5e', '#e879f9', '#22d3ee', '#facc15', '#fb923c', '#34d399'];
@@ -118,6 +120,7 @@ function ReliabilityRing({ score }: { score: number }) {
 
 export function BusDetailDrawer({
   bus,
+  paymentsEnabled = false,
   onClose,
   onFocusBus,
   onOpen3DView,
@@ -126,6 +129,7 @@ export function BusDetailDrawer({
 }: BusDetailDrawerProps) {
   const isCity = bus.serviceKind === 'city';
   const cityRouteBadge = isCity ? getCityRouteBadge(bus) : null;
+  const baseBid = getSponsorBaseBid(bus);
   const minNextBid = getMinimumNextBid(bus);
 
   const [drawerTab, setDrawerTab] = useState<'bid' | 'track'>(() =>
@@ -304,10 +308,11 @@ export function BusDetailDrawer({
     }
     const parsedBid = Math.round(Number(bidInput));
     if (!Number.isFinite(parsedBid) || parsedBid < minNextBid) {
+      setBidInput(String(minNextBid));
       setSponsorError(
         bus.sponsor?.bidAmount
           ? `Bid must beat ${formatInr(bus.sponsor.bidAmount)} (min ${formatInr(minNextBid)} to outbid).`
-          : `Minimum opening bid is ${formatInr(minNextBid)}.`
+          : `Minimum opening bid for ${isCity ? 'city' : 'intercity'} buses is ${formatInr(minNextBid)}.`
       );
       return;
     }
@@ -315,7 +320,7 @@ export function BusDetailDrawer({
     setSponsorError('');
     setSubmittingBid(true);
     try {
-      const ok = await onApplySponsor(
+      const result = await onApplySponsor(
         bus.id,
         {
           brandName: trimmed,
@@ -332,8 +337,10 @@ export function BusDetailDrawer({
         },
         scope
       );
-      if (ok !== false) {
+      if (result === true) {
         setDrawerTab('track');
+      } else if (typeof result === 'string' && result) {
+        setSponsorError(result);
       }
     } finally {
       setSubmittingBid(false);
@@ -922,9 +929,20 @@ export function BusDetailDrawer({
                 <Crown className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
               )}
               <div>
-                <h3 className="text-sm font-semibold text-slate-50 leading-tight">
-                  {bus.sponsor ? 'Outbid & Take Over This Bus' : 'Claim This Bus Ad Slot'}
-                </h3>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <h3 className="text-sm font-semibold text-slate-50 leading-tight">
+                    {bus.sponsor ? 'Outbid & Take Over This Bus' : 'Claim This Bus Ad Slot'}
+                  </h3>
+                  <span
+                    className={`font-mono-num text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
+                      isCity
+                        ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
+                        : 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                    }`}
+                  >
+                    Min {formatInr(baseBid)}
+                  </span>
+                </div>
                 <p className="text-[11px] text-slate-400 mt-0.5">
                   {bus.sponsor?.bidAmount
                     ? `Held at ${formatInr(bus.sponsor.bidAmount)} · Outbid from ${formatInr(minNextBid)}`
@@ -947,10 +965,18 @@ export function BusDetailDrawer({
               <div className="px-3 py-2 rounded-lg bg-slate-900/75 border border-slate-800 space-y-1 text-[11px]">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-300 truncate">
-                    {bus.sponsor ? `Held by ${bus.sponsor.brandName}` : 'Unclaimed bus slot'}
+                    {bus.sponsor
+                      ? `Held by ${bus.sponsor.brandName}`
+                      : `Unclaimed ${isCity ? 'city' : 'intercity'} bus slot`}
                   </span>
-                  <span className="font-mono-num text-amber-300 font-semibold shrink-0">
-                    Next min {formatInr(minNextBid)}
+                  <span
+                    className={`font-mono-num text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
+                      isCity
+                        ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
+                        : 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                    }`}
+                  >
+                    {bus.sponsor ? `Min ${formatInr(minNextBid)}` : `Min ${formatInr(baseBid)}`}
                   </span>
                 </div>
                 <p className="text-[10px] text-slate-500">
@@ -1044,18 +1070,36 @@ export function BusDetailDrawer({
                     />
                   </div>
                   <div className="col-span-2">
-                    <label htmlFor="sponsor-bid-input" className="block text-[11px] text-slate-300 mb-1">
-                      Bid (₹)
+                    <label
+                      htmlFor="sponsor-bid-input"
+                      className="flex items-center justify-between gap-1 text-[11px] text-slate-300 mb-1"
+                    >
+                      <span>Bid (₹)</span>
+                      <span
+                        className={`font-mono-num text-[9px] font-semibold px-1 py-0.5 rounded border leading-none ${
+                          isCity
+                            ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/35'
+                            : 'bg-amber-500/15 text-amber-200 border-amber-400/35'
+                        }`}
+                      >
+                        Min {formatInr(minNextBid)}
+                      </span>
                     </label>
                     <input
                       id="sponsor-bid-input"
                       type="number"
-                      min={0}
+                      min={minNextBid}
                       step={SPONSOR_BID_INCREMENT}
                       value={bidInput}
                       onChange={(e) => {
                         setBidInput(e.target.value);
                         if (sponsorError) setSponsorError('');
+                      }}
+                      onBlur={() => {
+                        const parsed = Math.round(Number(bidInput));
+                        if (!Number.isFinite(parsed) || parsed < minNextBid) {
+                          setBidInput(String(minNextBid));
+                        }
                       }}
                       className="w-full px-2.5 py-2 text-xs font-mono-num rounded-lg bg-slate-950/80 border border-slate-700 text-slate-100 focus:outline-none focus:border-amber-400"
                     />
@@ -1190,15 +1234,23 @@ export function BusDetailDrawer({
                     }`}
                   >
                     {submittingBid
-                      ? 'Saving…'
+                      ? 'Opening Razorpay…'
                       : bus.sponsor
-                        ? `Outbid (${formatInr(Number(bidInput) || minNextBid)})`
-                        : 'Claim & Wrap'}
+                        ? `Pay & Outbid (${formatInr(Math.max(minNextBid, Number(bidInput) || minNextBid))})`
+                        : `Pay & Claim (${formatInr(Math.max(minNextBid, Number(bidInput) || minNextBid))})`}
                   </button>
                 </div>
 
-                <p className="text-[10px] text-slate-500 text-center pt-0.5">
-                  Prototype bid · no real payment charged
+                <p className="text-[10px] text-center pt-0.5 text-slate-400">
+                  {paymentsEnabled ? (
+                    <span className="text-emerald-300/90">
+                      Secured by Razorpay · Ad goes live only after verified payment
+                    </span>
+                  ) : (
+                    <span className="text-amber-300/90">
+                      Payment required · Add Razorpay keys in Settings → Secrets to enable checkout
+                    </span>
+                  )}
                 </p>
               </form>
             </div>

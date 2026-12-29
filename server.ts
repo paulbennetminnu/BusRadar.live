@@ -7,6 +7,13 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  getRazorpayCredentials,
+  inrToPaise,
+  isValidRazorpayOrderId,
+  isValidRazorpayPaymentId,
+  verifyRazorpaySignature,
+} from './src/utils/razorpayServer.ts';
 
 dotenv.config();
 
@@ -20,7 +27,8 @@ const isProduction = process.env.NODE_ENV === 'production';
 const CHECKIN_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const FEED_CACHE_MS = 25 * 1000; // 25 seconds
 const FEED_FETCH_TIMEOUT_MS = 10_000;
-const BASE_BID_INR = 2500;
+const BASE_BID_INR = 500;
+const CITY_BASE_BID_INR = 100;
 const BID_INCREMENT_INR = 500;
 const MAX_BID_INR = 1_000_000;
 
@@ -51,6 +59,7 @@ interface StoredSponsor {
   adVideoUrl?: string;
   bidCount: number;
   previousBrand?: string;
+  paymentId?: string;
 }
 
 interface BidHistoryEvent {
@@ -66,6 +75,46 @@ interface BidHistoryEvent {
   bidAmount: number;
   timestamp: number;
   action: 'claim' | 'outbid';
+  paymentId?: string;
+}
+
+interface PendingRazorpayOrder {
+  orderId: string;
+  targetBusIds: string[];
+  brandName: string;
+  tagline: string;
+  color: string;
+  bidAmount: number;
+  amountPaise: number;
+  domain: string;
+  websiteUrl: string;
+  adVideoUrl?: string;
+  createdAt: number;
+  consumed: boolean;
+  appliedResult?: {
+    appliedCount: number;
+    sponsor: StoredSponsor;
+    event: BidHistoryEvent;
+    action: 'claim' | 'outbid';
+    paymentId: string;
+  };
+}
+
+const PENDING_ORDER_TTL_MS = 30 * 60 * 1000;
+const MAX_PENDING_ORDERS = 500;
+const pendingRazorpayOrders = new Map<string, PendingRazorpayOrder>();
+
+function prunePendingOrders(now = Date.now()) {
+  for (const [id, order] of pendingRazorpayOrders.entries()) {
+    if (now - order.createdAt > PENDING_ORDER_TTL_MS) {
+      pendingRazorpayOrders.delete(id);
+    }
+  }
+  while (pendingRazorpayOrders.size >= MAX_PENDING_ORDERS) {
+    const oldestKey = pendingRazorpayOrders.keys().next().value;
+    if (!oldestKey) break;
+    pendingRazorpayOrders.delete(oldestKey);
+  }
 }
 
 function sanitizeSafeDomainAndUrl(raw: unknown): { domain: string; websiteUrl: string } | null {
@@ -1922,6 +1971,14 @@ async function startServer() {
     return res.status(201).json({ busId, checkIn: updated });
   });
 
+  app.get('/api/payments/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      razorpayEnabled: Boolean(getRazorpayCredentials()),
+      currency: 'INR',
+    });
+  });
+
   app.get('/api/sponsorships/market', (_req, res) => {
     let totalMarketValueInr = 0;
     for (const s of sponsorships.values()) {
@@ -1933,7 +1990,9 @@ async function startServer() {
       totalOwnedBuses: sponsorships.size,
       totalMarketValueInr,
       baseBidInr: BASE_BID_INR,
+      cityBaseBidInr: CITY_BASE_BID_INR,
       bidIncrementInr: BID_INCREMENT_INR,
+      paymentsEnabled: Boolean(getRazorpayCredentials()),
       sponsorships: Object.fromEntries(sponsorships.entries()),
       history: bidHistory,
     });
@@ -2016,13 +2075,40 @@ async function startServer() {
     return res.sendFile(filePath);
   });
 
-  app.post('/api/sponsorships', (req, res) => {
-    const ip = req.ip || 'unknown';
-    if (isRateLimited(ip, 15)) {
-      return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+  function resolveBaseBidForBusId(busId: string): number {
+    if (busId.startsWith('city-')) return CITY_BASE_BID_INR;
+    if (busId.startsWith('bus-')) return BASE_BID_INR;
+    if (busId.startsWith('live-')) {
+      const liveMatch = cachedAllVehicles.find((v) => v.id === busId);
+      if (liveMatch) {
+        return liveMatch.serviceKind === 'city' ? CITY_BASE_BID_INR : BASE_BID_INR;
+      }
+      const feedMatch = PUBLIC_GTFS_FEEDS.find((f) => busId.startsWith(`live-${f.id}-`));
+      if (feedMatch) {
+        return feedMatch.serviceKind === 'city' ? CITY_BASE_BID_INR : BASE_BID_INR;
+      }
     }
+    return BASE_BID_INR;
+  }
 
-    const body = req.body ?? {};
+  interface ValidatedSponsorshipInput {
+    targetBusIds: string[];
+    brandName: string;
+    tagline: string;
+    color: string;
+    bidAmount: number;
+    domain: string;
+    websiteUrl: string;
+    adVideoUrl?: string;
+    highestCurrentBid: number;
+    previousBrand?: string;
+    maxBidCount: number;
+    minRequired: number;
+  }
+
+  function validateSponsorshipBody(
+    body: Record<string, unknown>
+  ): { ok: true; data: ValidatedSponsorshipInput } | { ok: false; status: number; error: string; minRequired?: number } {
     const targetBusIds: unknown = body.targetBusIds;
     if (
       !Array.isArray(targetBusIds) ||
@@ -2030,7 +2116,7 @@ async function startServer() {
       targetBusIds.length > 30 ||
       !targetBusIds.every((id) => typeof id === 'string' && VALID_ID_RE.test(id))
     ) {
-      return res.status(400).json({ error: 'Invalid target bus IDs.' });
+      return { ok: false, status: 400, error: 'Invalid target bus IDs.' };
     }
 
     const brandName = typeof body.brandName === 'string' ? body.brandName.trim() : '';
@@ -2039,16 +2125,20 @@ async function startServer() {
     const rawDomain = typeof body.domain === 'string' && body.domain.trim() ? body.domain : body.websiteUrl;
     const domainInfo = sanitizeSafeDomainAndUrl(rawDomain);
     if (!domainInfo) {
-      return res
-        .status(400)
-        .json({ error: 'Enter a valid company domain (e.g. yourcompany.com).' });
+      return {
+        ok: false,
+        status: 400,
+        error: 'Enter a valid company domain (e.g. yourcompany.com).',
+      };
     }
     const rawVideo = typeof body.adVideoUrl === 'string' ? body.adVideoUrl.trim() : '';
     const adVideoUrl = sanitizeSafeVideoUrl(rawVideo);
     if (rawVideo && !adVideoUrl) {
-      return res
-        .status(400)
-        .json({ error: 'Upload an MP4 file or paste a valid public https:// .mp4 video URL.' });
+      return {
+        ok: false,
+        status: 400,
+        error: 'Upload an MP4 file or paste a valid public https:// .mp4 video URL.',
+      };
     }
     const bidAmount =
       typeof body.bidAmount === 'number' && Number.isFinite(body.bidAmount)
@@ -2056,15 +2146,46 @@ async function startServer() {
         : 0;
 
     if (brandName.length < 1 || brandName.length > 40) {
-      return res.status(400).json({ error: 'Company name must be 1–40 characters.' });
+      return { ok: false, status: 400, error: 'Company name must be 1–40 characters.' };
     }
     if (!HEX_COLOR_RE.test(color)) {
-      return res.status(400).json({ error: 'Color must be a 6-digit hex code.' });
+      return { ok: false, status: 400, error: 'Color must be a 6-digit hex code.' };
     }
 
+    const quote = quoteCurrentBidRequirement(targetBusIds);
+    if (bidAmount < quote.minRequired || bidAmount > MAX_BID_INR) {
+      return {
+        ok: false,
+        status: quote.highestCurrentBid > 0 ? 409 : 400,
+        error:
+          quote.highestCurrentBid > 0
+            ? `Outbid required! Held by ${quote.previousBrand} at ₹${quote.highestCurrentBid.toLocaleString('en-IN')}. Minimum takeover bid is ₹${quote.minRequired.toLocaleString('en-IN')}.`
+            : `Minimum opening bid is ₹${quote.minRequired.toLocaleString('en-IN')}.`,
+        minRequired: quote.minRequired,
+      };
+    }
+
+    return {
+      ok: true,
+      data: {
+        targetBusIds: [...new Set(targetBusIds)],
+        brandName,
+        tagline,
+        color,
+        bidAmount,
+        domain: domainInfo.domain,
+        websiteUrl: domainInfo.websiteUrl,
+        ...(adVideoUrl ? { adVideoUrl } : {}),
+        ...quote,
+      },
+    };
+  }
+
+  function quoteCurrentBidRequirement(targetBusIds: string[]) {
     let highestCurrentBid = 0;
     let previousBrand: string | undefined;
     let maxBidCount = 0;
+    let openingBaseBid = CITY_BASE_BID_INR;
     for (const id of targetBusIds) {
       const existing = sponsorships.get(id);
       if (existing) {
@@ -2074,58 +2195,232 @@ async function startServer() {
         }
         if (existing.bidCount > maxBidCount) maxBidCount = existing.bidCount;
       }
+      const busBaseBid = resolveBaseBidForBusId(id);
+      if (busBaseBid > openingBaseBid) openingBaseBid = busBaseBid;
     }
-    const minRequired = highestCurrentBid > 0 ? highestCurrentBid + BID_INCREMENT_INR : BASE_BID_INR;
-    if (bidAmount < minRequired || bidAmount > MAX_BID_INR) {
-      return res.status(highestCurrentBid > 0 ? 409 : 400).json({
-        error:
-          highestCurrentBid > 0
-            ? `Outbid required! Held by ${previousBrand} at ₹${highestCurrentBid.toLocaleString('en-IN')}. Minimum takeover bid is ₹${minRequired.toLocaleString('en-IN')}.`
-            : `Minimum opening bid is ₹${minRequired.toLocaleString('en-IN')}.`,
-        minRequired,
-      });
-    }
+    const minRequired = highestCurrentBid > 0 ? highestCurrentBid + BID_INCREMENT_INR : openingBaseBid;
+    return { highestCurrentBid, previousBrand, maxBidCount, minRequired };
+  }
 
+  function commitSponsorshipEntry(
+    payload: {
+      targetBusIds: string[];
+      brandName: string;
+      tagline: string;
+      color: string;
+      bidAmount: number;
+      domain: string;
+      websiteUrl: string;
+      adVideoUrl?: string;
+    },
+    quote: { highestCurrentBid: number; previousBrand?: string; maxBidCount: number },
+    paymentId?: string
+  ) {
     const now = Date.now();
-    const action: 'claim' | 'outbid' = highestCurrentBid > 0 ? 'outbid' : 'claim';
+    const action: 'claim' | 'outbid' = quote.highestCurrentBid > 0 ? 'outbid' : 'claim';
     const entry: StoredSponsor = {
-      brandName,
-      tagline,
-      color,
+      brandName: payload.brandName,
+      tagline: payload.tagline,
+      color: payload.color,
       appliedAt: now,
-      bidAmount,
-      domain: domainInfo.domain,
-      websiteUrl: domainInfo.websiteUrl,
-      ...(adVideoUrl ? { adVideoUrl } : {}),
-      bidCount: maxBidCount + 1,
-      previousBrand,
+      bidAmount: payload.bidAmount,
+      domain: payload.domain,
+      websiteUrl: payload.websiteUrl,
+      ...(payload.adVideoUrl ? { adVideoUrl: payload.adVideoUrl } : {}),
+      bidCount: quote.maxBidCount + 1,
+      previousBrand: quote.previousBrand,
+      ...(paymentId ? { paymentId } : {}),
     };
-    for (const id of targetBusIds) {
+    for (const id of payload.targetBusIds) {
       sponsorships.set(id, entry);
     }
 
     const event: BidHistoryEvent = {
       id: `bid-${now}-${Math.random().toString(36).slice(2, 8)}`,
-      busIds: [...targetBusIds],
-      primaryBusId: targetBusIds[0],
-      brandName,
-      domain: domainInfo.domain,
-      ...(adVideoUrl ? { adVideoUrl } : {}),
-      previousBrand,
-      color,
-      tagline,
-      bidAmount,
+      busIds: [...payload.targetBusIds],
+      primaryBusId: payload.targetBusIds[0],
+      brandName: payload.brandName,
+      domain: payload.domain,
+      ...(payload.adVideoUrl ? { adVideoUrl: payload.adVideoUrl } : {}),
+      previousBrand: quote.previousBrand,
+      color: payload.color,
+      tagline: payload.tagline,
+      bidAmount: payload.bidAmount,
       timestamp: now,
       action,
+      ...(paymentId ? { paymentId } : {}),
     };
     bidHistory.unshift(event);
     if (bidHistory.length > MAX_BID_HISTORY) bidHistory.length = MAX_BID_HISTORY;
 
-    return res.status(201).json({
-      appliedCount: targetBusIds.length,
+    return {
+      appliedCount: payload.targetBusIds.length,
       sponsor: entry,
       event,
       action,
+    };
+  }
+
+  app.post('/api/payments/razorpay/order', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(ip, 15)) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+    }
+    const creds = getRazorpayCredentials();
+    if (!creds) {
+      return res.status(503).json({
+        error: 'Razorpay is not configured on the server yet. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.',
+      });
+    }
+
+    const validated = validateSponsorshipBody((req.body ?? {}) as Record<string, unknown>);
+    if (!validated.ok) {
+      return res.status(validated.status).json({
+        error: validated.error,
+        ...(validated.minRequired !== undefined ? { minRequired: validated.minRequired } : {}),
+      });
+    }
+
+    const { data } = validated;
+    const amountPaise = inrToPaise(data.bidAmount);
+    const receipt = `br_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`.slice(0, 40);
+    const basicAuth = Buffer.from(`${creds.keyId}:${creds.keySecret}`).toString('base64');
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
+    try {
+      const rpRes = await fetch('https://api.razorpay.com/v1/orders', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basicAuth}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          amount: amountPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            brand: data.brandName.slice(0, 40),
+            domain: data.domain.slice(0, 60),
+            buses: data.targetBusIds.slice(0, 6).join(',').slice(0, 200),
+          },
+        }),
+        signal: controller.signal,
+      });
+      const rpJson = (await rpRes.json().catch(() => ({}))) as {
+        id?: string;
+        amount?: number;
+        currency?: string;
+        error?: { description?: string };
+      };
+      if (!rpRes.ok || !isValidRazorpayOrderId(rpJson.id)) {
+        return res.status(502).json({
+          error: rpJson.error?.description || 'Could not create Razorpay payment order.',
+        });
+      }
+
+      prunePendingOrders();
+      pendingRazorpayOrders.set(rpJson.id, {
+        orderId: rpJson.id,
+        targetBusIds: data.targetBusIds,
+        brandName: data.brandName,
+        tagline: data.tagline,
+        color: data.color,
+        bidAmount: data.bidAmount,
+        amountPaise,
+        domain: data.domain,
+        websiteUrl: data.websiteUrl,
+        ...(data.adVideoUrl ? { adVideoUrl: data.adVideoUrl } : {}),
+        createdAt: Date.now(),
+        consumed: false,
+      });
+
+      return res.status(201).json({
+        orderId: rpJson.id,
+        amount: amountPaise,
+        currency: 'INR',
+        keyId: creds.keyId,
+        bidAmount: data.bidAmount,
+        busCount: data.targetBusIds.length,
+      });
+    } catch {
+      return res.status(502).json({ error: 'Unable to reach Razorpay. Please try again.' });
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+
+  app.post('/api/payments/razorpay/verify', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(ip, 20)) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+    }
+    const creds = getRazorpayCredentials();
+    if (!creds) {
+      return res.status(503).json({
+        error: 'Razorpay is not configured on the server.',
+      });
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const orderId = body.razorpay_order_id;
+    const paymentId = body.razorpay_payment_id;
+    const signature = body.razorpay_signature;
+
+    if (!isValidRazorpayOrderId(orderId) || !isValidRazorpayPaymentId(paymentId)) {
+      return res.status(400).json({ error: 'Invalid payment confirmation identifiers.' });
+    }
+    if (!verifyRazorpaySignature(orderId, paymentId, signature, creds.keySecret)) {
+      return res.status(400).json({ error: 'Payment signature verification failed.' });
+    }
+
+    prunePendingOrders();
+    const pending = pendingRazorpayOrders.get(orderId);
+    if (!pending) {
+      return res.status(404).json({
+        error: 'Payment order expired or was not found. Contact support with your payment ID.',
+        paymentId,
+      });
+    }
+
+    if (pending.consumed && pending.appliedResult) {
+      return res.status(200).json(pending.appliedResult);
+    }
+    if (pending.consumed) {
+      return res.status(409).json({
+        error: 'This payment order has already been processed.',
+        paymentId,
+      });
+    }
+
+    const quote = quoteCurrentBidRequirement(pending.targetBusIds);
+    if (pending.bidAmount < quote.minRequired) {
+      pending.consumed = true;
+      return res.status(409).json({
+        error: `Another brand outbid this slot while checkout was open (new min ₹${quote.minRequired.toLocaleString('en-IN')}). Save payment ID ${paymentId} for refund support.`,
+        paymentId,
+        minRequired: quote.minRequired,
+      });
+    }
+
+    const committed = commitSponsorshipEntry(pending, quote, paymentId);
+    const result = { ...committed, paymentId };
+    pending.consumed = true;
+    pending.appliedResult = result;
+
+    return res.status(201).json(result);
+  });
+
+  app.post('/api/sponsorships', (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (isRateLimited(ip, 15)) {
+      return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
+    }
+
+    return res.status(402).json({
+      error: getRazorpayCredentials()
+        ? 'Payment via Razorpay Checkout is required before an ad can be placed on a bus.'
+        : 'Payment is required, but Razorpay keys are not configured on this server yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings → Secrets (or Render Environment).',
     });
   });
 

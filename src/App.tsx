@@ -21,6 +21,7 @@ import type {
   NearbyCityOption,
   SponsorLivery,
 } from './types/bus';
+import { openRazorpayCheckout } from './utils/razorpayCheckout';
 import {
   DEFAULT_SIM_TIME_SCALE,
   applyRiderCheckIn,
@@ -28,6 +29,7 @@ import {
   createCombinedFleet,
   filterBuses,
   findNearbyBuses,
+  getSponsorBaseBid,
   mergeLiveFeedData,
 } from './utils/simulation';
 
@@ -63,6 +65,7 @@ export default function App() {
   const [totalOwnedBuses, setTotalOwnedBuses] = useState(0);
   const [totalMarketValueInr, setTotalMarketValueInr] = useState(0);
   const [bidHistory, setBidHistory] = useState<AdBidEvent[]>([]);
+  const [paymentsEnabled, setPaymentsEnabled] = useState(false);
 
   // Nearby radar state
   const [nearbyOpen, setNearbyOpen] = useState(false);
@@ -100,6 +103,9 @@ export default function App() {
       setTotalOwnedBuses(market.totalOwnedBuses);
       setTotalMarketValueInr(market.totalMarketValueInr);
       setBidHistory(market.history);
+      if (typeof market.paymentsEnabled === 'boolean') {
+        setPaymentsEnabled(market.paymentsEnabled);
+      }
     } catch {
       // Ignore transient network errors
     }
@@ -393,7 +399,7 @@ export default function App() {
       targetBusId: string,
       livery: Omit<SponsorLivery, 'appliedAt'>,
       scope: 'bus' | 'corridor'
-    ): Promise<boolean> => {
+    ): Promise<boolean | string> => {
       const target = busesRef.current.find((b) => b.id === targetBusId);
       if (!target) return false;
 
@@ -404,42 +410,106 @@ export default function App() {
         }
       }
 
-      // Server-authoritative outbid check (ads remain permanent until outbid!)
+      // Payment-gated flow: NEVER place an advertisement until Razorpay payment is verified server-side
       let serverSponsor: SponsorLivery | null = null;
       let action: 'claim' | 'outbid' = target.sponsor ? 'outbid' : 'claim';
       let previousBrand = target.sponsor?.brandName;
+      let verifiedPaymentId: string | undefined;
+
+      const requestPayload = {
+        targetBusIds,
+        brandName: livery.brandName,
+        tagline: livery.tagline,
+        color: livery.color,
+        bidAmount: livery.bidAmount ?? getSponsorBaseBid(target),
+        domain: livery.domain ?? livery.websiteUrl ?? '',
+        ...(livery.websiteUrl ? { websiteUrl: livery.websiteUrl } : {}),
+        ...(livery.adVideoUrl ? { adVideoUrl: livery.adVideoUrl } : {}),
+      };
 
       try {
-        const res = await fetch('/api/sponsorships', {
+        const orderRes = await fetch('/api/payments/razorpay/order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            targetBusIds,
-            brandName: livery.brandName,
-            tagline: livery.tagline,
-            color: livery.color,
-            bidAmount: livery.bidAmount ?? 2500,
-            domain: livery.domain ?? livery.websiteUrl ?? '',
-            ...(livery.websiteUrl ? { websiteUrl: livery.websiteUrl } : {}),
-            ...(livery.adVideoUrl ? { adVideoUrl: livery.adVideoUrl } : {}),
-          }),
+          body: JSON.stringify(requestPayload),
         });
-        const data = (await res.json().catch(() => ({}))) as {
+        const orderData = (await orderRes.json().catch(() => ({}))) as {
+          error?: string;
+          orderId?: string;
+          amount?: number;
+          currency?: string;
+          keyId?: string;
+          bidAmount?: number;
+          busCount?: number;
+        };
+        if (orderRes.status === 503) {
+          setPaymentsEnabled(false);
+          const msg =
+            'Razorpay keys are not set on this server yet. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings → Secrets (or Render Environment) to open the payment page. No ad was placed.';
+          showFeedback(msg);
+          return msg;
+        }
+        if (!orderRes.ok || !orderData.orderId || !orderData.keyId || !orderData.amount) {
+          const msg = orderData.error ?? 'Could not start Razorpay payment. No ad was placed.';
+          showFeedback(msg);
+          void syncAdMarket();
+          void syncLiveFeeds();
+          return msg;
+        }
+
+        setPaymentsEnabled(true);
+
+        const checkoutResult = await openRazorpayCheckout({
+          keyId: orderData.keyId,
+          orderId: orderData.orderId,
+          amountPaise: orderData.amount,
+          currency: orderData.currency ?? 'INR',
+          brandName: livery.brandName,
+          description:
+            scope === 'corridor' && targetBusIds.length > 1
+              ? `Ad wrap on ${targetBusIds.length} buses (${target.highway})`
+              : `Ad wrap on ${target.serviceNumber}`,
+          themeColor: livery.color,
+        });
+
+        const verifyRes = await fetch('/api/payments/razorpay/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(checkoutResult),
+        });
+        const verifyData = (await verifyRes.json().catch(() => ({}))) as {
           error?: string;
           sponsor?: SponsorLivery;
           action?: 'claim' | 'outbid';
+          paymentId?: string;
         };
-        if (!res.ok) {
-          showFeedback(data.error ?? 'Could not place bid. Please try again.');
+        if (!verifyRes.ok) {
+          const msg =
+            verifyData.error ?? 'Payment could not be verified. Contact support with your payment ID.';
+          showFeedback(msg);
+          void syncAdMarket();
           void syncLiveFeeds();
-          return false;
+          return msg;
         }
-        serverSponsor = data.sponsor ?? null;
-        if (data.action) action = data.action;
-        if (data.sponsor?.previousBrand) previousBrand = data.sponsor.previousBrand;
-      } catch {
-        showFeedback('Server unreachable. Bid could not be placed.');
-        return false;
+        serverSponsor = verifyData.sponsor ?? null;
+        if (verifyData.action) action = verifyData.action;
+        if (verifyData.sponsor?.previousBrand) previousBrand = verifyData.sponsor.previousBrand;
+        verifiedPaymentId = verifyData.paymentId ?? verifyData.sponsor?.paymentId;
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.name === 'RazorpayDismissed'
+            ? 'Payment cancelled — no ad was placed and no charge was made.'
+            : err instanceof Error && err.message
+              ? err.message
+              : 'Payment server unreachable — no ad was placed.';
+        showFeedback(msg);
+        return msg;
+      }
+
+      if (!serverSponsor || !verifiedPaymentId) {
+        const msg = 'Payment verification incomplete — ad was not placed.';
+        showFeedback(msg);
+        return msg;
       }
 
       const appliedLivery: Omit<SponsorLivery, 'appliedAt'> = serverSponsor
@@ -453,6 +523,7 @@ export default function App() {
             adVideoUrl: serverSponsor.adVideoUrl,
             bidCount: serverSponsor.bidCount,
             previousBrand: serverSponsor.previousBrand,
+            ...(serverSponsor.paymentId ? { paymentId: serverSponsor.paymentId } : {}),
           }
         : livery;
 
@@ -472,21 +543,22 @@ export default function App() {
       setBusesSnapshot([...busesRef.current]);
       void syncAdMarket();
 
-      const bidFormatted = `₹${(appliedLivery.bidAmount ?? 2500).toLocaleString('en-IN')}`;
+      const bidFormatted = `₹${(appliedLivery.bidAmount ?? getSponsorBaseBid(target)).toLocaleString('en-IN')}`;
+      const paySuffix = verifiedPaymentId ? ` · Paid (${verifiedPaymentId})` : '';
       if (action === 'outbid' && previousBrand) {
         showFeedback(
-          `${appliedLivery.brandName} outbid ${previousBrand} on ${target.serviceNumber} for ${bidFormatted}!`
+          `${appliedLivery.brandName} outbid ${previousBrand} on ${target.serviceNumber} for ${bidFormatted}${paySuffix}`
         );
       } else {
         showFeedback(
           scope === 'corridor' && targetBusIds.length > 1
-            ? `${appliedLivery.brandName} claimed ${targetBusIds.length} buses for ${bidFormatted}`
-            : `${appliedLivery.brandName} claimed ${target.serviceNumber} for ${bidFormatted}`
+            ? `${appliedLivery.brandName} claimed ${targetBusIds.length} buses for ${bidFormatted}${paySuffix}`
+            : `${appliedLivery.brandName} claimed ${target.serviceNumber} for ${bidFormatted}${paySuffix}`
         );
       }
       return true;
     },
-    [showFeedback, syncAdMarket, syncLiveFeeds]
+    [paymentsEnabled, showFeedback, syncAdMarket, syncLiveFeeds]
   );
 
   const handleOpen3DView = useCallback(
@@ -612,6 +684,7 @@ export default function App() {
           totalOwnedBuses={totalOwnedBuses}
           totalMarketValueInr={totalMarketValueInr}
           history={bidHistory}
+          paymentsEnabled={paymentsEnabled}
           onSelectBus={handleSelectBus}
           onClose={() => setMarketOpen(false)}
         />
@@ -621,6 +694,7 @@ export default function App() {
       {selectedBus && (
         <BusDetailDrawer
           bus={selectedBus}
+          paymentsEnabled={paymentsEnabled}
           onClose={() => setSelectedBusId(null)}
           onFocusBus={(bus) =>
             flyTo(bus.position.lat, bus.position.lng, bus.serviceKind === 'city' ? 12.75 : 9)

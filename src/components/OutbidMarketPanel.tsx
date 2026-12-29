@@ -2,10 +2,12 @@ import { useMemo, useState } from 'react';
 import { Crown, ExternalLink, Flame, History, PlusCircle, Trophy, X } from 'lucide-react';
 import type { AdBidEvent, BusState } from '../types/bus';
 import {
-  DEFAULT_SPONSOR_BASE_BID,
+  CITY_SPONSOR_BASE_BID,
+  INTERCITY_SPONSOR_BASE_BID,
   SPONSOR_BID_INCREMENT,
   getCityRouteBadge,
   getMinimumNextBid,
+  getSponsorBaseBid,
 } from '../utils/simulation';
 
 interface OutbidMarketPanelProps {
@@ -13,6 +15,7 @@ interface OutbidMarketPanelProps {
   totalOwnedBuses: number;
   totalMarketValueInr: number;
   history: AdBidEvent[];
+  paymentsEnabled?: boolean;
   onSelectBus: (busId: string) => void;
   onClose: () => void;
 }
@@ -37,6 +40,7 @@ export function OutbidMarketPanel({
   totalOwnedBuses,
   totalMarketValueInr,
   history,
+  paymentsEnabled = false,
   onSelectBus,
   onClose,
 }: OutbidMarketPanelProps) {
@@ -170,16 +174,25 @@ export function OutbidMarketPanel({
                 <Crown className="w-7 h-7 text-amber-400/80 mx-auto mb-2" aria-hidden="true" />
                 <div className="text-sm font-semibold text-slate-100">All buses are unclaimed</div>
                 <p className="text-xs text-slate-400 mt-1 max-w-[260px] mx-auto leading-relaxed">
-                  Be first to buy a live bus from {formatInr(DEFAULT_SPONSOR_BASE_BID)} and wrap its
-                  2D icon and 3D coach with your brand ad.
+                  Be first to buy a live bus from {formatInr(CITY_SPONSOR_BASE_BID)} (city) or{' '}
+                  {formatInr(INTERCITY_SPONSOR_BASE_BID)} (intercity) and wrap its 2D icon and 3D
+                  coach with your brand ad.
                 </p>
+                <div className="mt-2.5 flex items-center justify-center gap-1.5">
+                  <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-400/30">
+                    City · Min {formatInr(CITY_SPONSOR_BASE_BID)}
+                  </span>
+                  <span className="font-mono-num text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/30">
+                    Intercity · Min {formatInr(INTERCITY_SPONSOR_BASE_BID)}
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setTab('open')}
                   className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold transition-colors"
                 >
                   <PlusCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                  Claim First Bus ({formatInr(DEFAULT_SPONSOR_BASE_BID)})
+                  Claim First Bus (From {formatInr(CITY_SPONSOR_BASE_BID)})
                 </button>
               </div>
             ) : (
@@ -240,22 +253,31 @@ export function OutbidMarketPanel({
                               <ExternalLink className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                             </a>
                           )}
-                          <div className="flex items-center gap-2 text-[10px] text-slate-500 mt-1 font-mono-num">
-                            <span className="text-slate-300 font-semibold">{bus.serviceNumber}</span>
-                            <span>·</span>
-                            <span>{bus.operatorName}</span>
-                            {sp.bidCount && sp.bidCount > 1 && (
-                              <>
-                                <span>·</span>
-                                <span className="text-rose-300">{sp.bidCount}× bids</span>
-                              </>
-                            )}
-                          </div>
+                        <div className="flex items-center gap-1.5 text-[10px] text-slate-500 mt-1 font-mono-num flex-wrap">
+                          <span className="text-slate-300 font-semibold">{bus.serviceNumber}</span>
+                          <span>·</span>
+                          <span>{bus.operatorName}</span>
+                          <span
+                            className={`text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
+                              bus.serviceKind === 'city'
+                                ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/30'
+                                : 'bg-amber-500/15 text-amber-200 border-amber-400/30'
+                            }`}
+                          >
+                            Min {formatInr(getSponsorBaseBid(bus))}
+                          </span>
+                          {sp.bidCount && sp.bidCount > 1 && (
+                            <>
+                              <span>·</span>
+                              <span className="text-rose-300">{sp.bidCount}× bids</span>
+                            </>
+                          )}
+                        </div>
                         </div>
                       </div>
                       <div className="text-right shrink-0">
                         <div className="font-mono-num text-xs font-bold text-emerald-300">
-                          {formatInr(sp.bidAmount ?? DEFAULT_SPONSOR_BASE_BID)}
+                          {formatInr(sp.bidAmount ?? getSponsorBaseBid(bus))}
                         </div>
                         <button
                           type="button"
@@ -292,7 +314,9 @@ export function OutbidMarketPanel({
         {tab === 'open' && (
           <div className="space-y-1.5">
             {openBuses.map((bus) => {
-              const badge = bus.serviceKind === 'city' ? getCityRouteBadge(bus) : null;
+              const isCity = bus.serviceKind === 'city';
+              const badge = isCity ? getCityRouteBadge(bus) : null;
+              const baseBid = getSponsorBaseBid(bus);
               return (
                 <button
                   key={bus.id}
@@ -320,9 +344,20 @@ export function OutbidMarketPanel({
                       {bus.operatorName} · {bus.speedKmh} km/h · {bus.cityName ?? bus.region}
                     </div>
                   </div>
-                  <span className="font-mono-num text-[11px] font-semibold text-amber-300 shrink-0">
-                    Buy {formatInr(DEFAULT_SPONSOR_BASE_BID)} →
-                  </span>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <span
+                      className={`font-mono-num text-[9px] font-semibold px-1.5 py-0.5 rounded border ${
+                        isCity
+                          ? 'bg-cyan-500/15 text-cyan-200 border-cyan-400/30'
+                          : 'bg-amber-500/15 text-amber-200 border-amber-400/30'
+                      }`}
+                    >
+                      Min {formatInr(baseBid)}
+                    </span>
+                    <span className="font-mono-num text-[11px] font-semibold text-amber-300">
+                      Buy {formatInr(baseBid)} →
+                    </span>
+                  </div>
                 </button>
               );
             })}
@@ -388,10 +423,16 @@ export function OutbidMarketPanel({
         )}
       </div>
 
-      {/* Honest Prototype Notice */}
+      {/* Payment Mode Notice */}
       <div className="px-4 py-2.5 border-t border-slate-800/80 bg-slate-950/60 text-[10px] text-slate-400 flex items-center justify-between gap-2 shrink-0">
-        <span>Prototype auction · No real payment charged</span>
-        <span className="font-mono-num text-slate-500">Min {formatInr(DEFAULT_SPONSOR_BASE_BID)}</span>
+        <span className={paymentsEnabled ? 'text-emerald-300' : 'text-amber-300'}>
+          {paymentsEnabled
+            ? 'Secured by Razorpay · Verified server-side'
+            : 'Payment required · Add Razorpay keys on server'}
+        </span>
+        <span className="font-mono-num text-slate-500 whitespace-nowrap">
+          Min {formatInr(CITY_SPONSOR_BASE_BID)} city · {formatInr(INTERCITY_SPONSOR_BASE_BID)} intercity
+        </span>
       </div>
     </aside>
   );
