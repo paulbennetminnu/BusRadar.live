@@ -1,0 +1,6 @@
+{
+  "name": "BusRadar India",
+  "description": "Live interactive radar map for Indian intercity buses with real-time highway simulation, confidence badges, nearby radar, reliability scores, rider check-ins, and corridor sponsorships.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
