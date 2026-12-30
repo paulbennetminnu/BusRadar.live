@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { DATA_SOURCE_META } from '../data/corridors';
-import type { BusState, CityClusterSummary, FilterSource, LatLng, ModeFilter } from '../types/bus';
+import type {
+  BusState,
+  CityClusterSummary,
+  FilterSource,
+  LatLng,
+  ModeFilter,
+} from '../types/bus';
 import {
-  COMPUTED_CITY_ROUTES,
-  COMPUTED_CORRIDORS,
-  advanceBusPosition,
   computeCityClusters,
   filterBuses,
   getCityRouteBadge,
+  hashStableId,
+  projectDeadReckoningPosition,
 } from '../utils/simulation';
 
 export interface MapCameraTarget {
@@ -19,12 +24,15 @@ export interface MapCameraTarget {
   seq: number;
 }
 
-const CITY_ZOOM_THRESHOLD = 10;
+const CITY_ZOOM_THRESHOLD = 9.75;
+const CITY_ROUTE_PILL_ZOOM = 11.25;
+const COMPACT_MARKER_ZOOM = 0;
 
 interface RadarMapProps {
   busesRef: React.MutableRefObject<BusState[]>;
   busesSnapshot: BusState[];
   selectedBusId: string | null;
+  selectedRouteShape?: [number, number][] | null;
   filterSource: FilterSource;
   modeFilter: ModeFilter;
   searchQuery: string;
@@ -41,13 +49,20 @@ interface RadarMapProps {
   onMapReady?: (api: { zoomIn: () => void; zoomOut: () => void }) => void;
 }
 
-const CITY_ROUTE_PILL_ZOOM = 11.25;
+function getMinSpacingPx(zoom: number): number {
+  if (zoom < 4.75) return 15;
+  if (zoom < 6.0) return 13;
+  if (zoom < 7.5) return 10;
+  if (zoom < 9.0) return 7;
+  return 0;
+}
 
 function buildBusMarkerHtml(
   bus: BusState,
   isSelected: boolean,
   animateLivery: boolean,
-  showRoutePill = false
+  showRoutePill = false,
+  isCompact = false
 ): string {
   const sourceColor = DATA_SOURCE_META[bus.dataSource].color;
   const isCity = bus.serviceKind === 'city';
@@ -58,102 +73,65 @@ function buildBusMarkerHtml(
     : sourceColor;
   const fillColor = bus.sponsor ? bus.sponsor.color : defaultFill;
   const strokeColor = isSelected ? '#f8fafc' : '#070b12';
-  const strokeWidth = isSelected ? '2.2' : '1.4';
+  const strokeWidth = isSelected ? '2.2' : '1.3';
   const sponsorRing = bus.sponsor
     ? `<span class="bus-sponsor-ring" style="--sponsor-color:${bus.sponsor.color}"></span>`
     : '';
   const selectedRing = isSelected ? `<span class="bus-selected-ring"></span>` : '';
   const swapClass = animateLivery ? ' bus-livery-swap' : '';
 
-  if (isCity) {
-    const routeBadge = showRoutePill ? getCityRouteBadge(bus) : null;
-    const pillHtml = routeBadge
-      ? `<span class="city-route-pill${bus.sponsor ? ' is-sponsored' : ''}"${bus.sponsor ? ` style="--sponsor-color:${bus.sponsor.color}"` : ''}>${escapeTooltipHtml(routeBadge)}</span>`
-      : '';
-    // Compact top-down city bus silhouette with optional crisp route number badge (e.g. 222, 500D, 20A)
+  // Sleek, unobtrusive directional radar blip when zoomed out over all of India
+  if (isCompact && !isSelected && !bus.sponsor) {
     return `
       <span
-        class="bus-marker-btn is-city${isSelected ? ' is-selected' : ''}${swapClass}"
+        class="bus-marker-btn is-compact${swapClass}"
         data-bus-id="${bus.id}"
         aria-hidden="true"
       >
-        ${selectedRing}
-        ${sponsorRing}
-        ${pillHtml}
         <span class="bus-marker-rotor" style="transform: rotate(${bus.headingDeg.toFixed(1)}deg);">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-            <!-- Side mirrors -->
-            <rect x="5.2" y="5.5" width="1.6" height="1.1" rx="0.5" fill="${strokeColor}" />
-            <rect x="17.2" y="5.5" width="1.6" height="1.1" rx="0.5" fill="${strokeColor}" />
-            <!-- City bus body -->
-            <rect
-              x="6.8"
-              y="3.2"
-              width="10.4"
-              height="17.6"
-              rx="3"
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+            <path
+              d="M12 2.5L18.2 19.2L12 15.6L5.8 19.2L12 2.5Z"
               fill="${fillColor}"
-              stroke="${strokeColor}"
-              stroke-width="${strokeWidth}"
+              stroke="#070b12"
+              stroke-width="1.6"
+              stroke-linejoin="round"
             />
-            <!-- Front windshield -->
-            <rect x="8.1" y="5.1" width="7.8" height="3.1" rx="1.1" fill="#0b1120" fill-opacity="0.9" />
-            <!-- Headlights -->
-            <rect x="8.1" y="3.8" width="2" height="0.9" rx="0.4" fill="#fef08a" />
-            <rect x="13.9" y="3.8" width="2" height="0.9" rx="0.4" fill="#fef08a" />
-            <!-- Roof AC / battery unit + confidence dot -->
-            <rect x="9.1" y="10" width="5.8" height="6.8" rx="1.2" fill="#0f172a" fill-opacity="0.28" />
-            <circle cx="12" cy="13.4" r="2.1" fill="${sourceColor}" stroke="#070b12" stroke-width="1" />
-            <!-- Rear taillights -->
-            <rect x="8.3" y="19.3" width="2.1" height="0.9" rx="0.4" fill="#fb7185" />
-            <rect x="13.6" y="19.3" width="2.1" height="0.9" rx="0.4" fill="#fb7185" />
           </svg>
         </span>
       </span>
     `;
   }
 
-  // Larger top-down highway coach silhouette for intercity buses
+  if (isCity) {
+    const routeBadge = showRoutePill ? getCityRouteBadge(bus) : null;
+    const pillHtml = routeBadge
+      ? `<span class="city-route-pill${bus.sponsor ? ' is-sponsored' : ''}"${bus.sponsor ? ` style="--sponsor-color:${bus.sponsor.color}"` : ''}>${escapeTooltipHtml(routeBadge)}</span>`
+      : '';
+    return `
+      <span class="bus-marker-btn is-city${isSelected ? ' is-selected' : ''}${swapClass}" data-bus-id="${bus.id}" aria-hidden="true">
+        ${selectedRing}${sponsorRing}${pillHtml}
+        <span class="bus-marker-rotor" style="transform: rotate(${bus.headingDeg.toFixed(0)}deg);">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+            <rect x="6.5" y="3" width="11" height="18" rx="3" fill="${fillColor}" stroke="${strokeColor}" stroke-width="${strokeWidth}" />
+            <rect x="8.2" y="5" width="7.6" height="3.2" rx="1" fill="#0b1120" fill-opacity="0.9" />
+            <circle cx="12" cy="13.5" r="2.1" fill="${sourceColor}" stroke="#070b12" stroke-width="1" />
+            <rect x="8.2" y="19.3" width="7.6" height="1" rx="0.4" fill="#fb7185" />
+          </svg>
+        </span>
+      </span>
+    `;
+  }
+
   return `
-    <span
-      class="bus-marker-btn${isSelected ? ' is-selected' : ''}${swapClass}"
-      data-bus-id="${bus.id}"
-      aria-hidden="true"
-    >
-      ${selectedRing}
-      ${sponsorRing}
-      <span class="bus-marker-rotor" style="transform: rotate(${bus.headingDeg.toFixed(1)}deg);">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-          <!-- Side mirrors -->
-          <rect x="4.4" y="4.8" width="1.9" height="1.2" rx="0.5" fill="${strokeColor}" />
-          <rect x="17.7" y="4.8" width="1.9" height="1.2" rx="0.5" fill="${strokeColor}" />
-          <!-- Coach body -->
-          <rect
-            x="6"
-            y="2.1"
-            width="12"
-            height="19.8"
-            rx="3.2"
-            fill="${fillColor}"
-            stroke="${strokeColor}"
-            stroke-width="${strokeWidth}"
-          />
-          <!-- Panoramic front windshield -->
-          <path
-            d="M7.6 5.2C7.8 4.1 8.8 3.6 12 3.6C15.2 3.6 16.2 4.1 16.4 5.2L16.1 7.8H7.9L7.6 5.2Z"
-            fill="#0b1120"
-            fill-opacity="0.9"
-          />
-          <!-- Dual headlights -->
-          <rect x="7.6" y="2.6" width="2.3" height="1" rx="0.4" fill="#fef08a" />
-          <rect x="14.1" y="2.6" width="2.3" height="1" rx="0.4" fill="#fef08a" />
-          <!-- Roof AC pods -->
-          <rect x="8.8" y="9.4" width="6.4" height="3.8" rx="1" fill="#f8fafc" fill-opacity="0.32" />
-          <rect x="9.4" y="14.6" width="5.2" height="3.2" rx="0.9" fill="#0f172a" fill-opacity="0.28" />
-          <!-- Rear window & taillights -->
-          <rect x="8.3" y="19.1" width="7.4" height="1.2" rx="0.4" fill="#0b1120" fill-opacity="0.72" />
-          <rect x="7.6" y="20.7" width="2.4" height="0.9" rx="0.4" fill="#fb7185" />
-          <rect x="14" y="20.7" width="2.4" height="0.9" rx="0.4" fill="#fb7185" />
+    <span class="bus-marker-btn${isSelected ? ' is-selected' : ''}${swapClass}" data-bus-id="${bus.id}" aria-hidden="true">
+      ${selectedRing}${sponsorRing}
+      <span class="bus-marker-rotor" style="transform: rotate(${bus.headingDeg.toFixed(0)}deg);">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none">
+          <rect x="6" y="2.2" width="12" height="19.6" rx="3.2" fill="${fillColor}" stroke="${strokeColor}" stroke-width="${strokeWidth}" />
+          <path d="M7.6 5.2C7.8 4.1 8.8 3.6 12 3.6C15.2 3.6 16.2 4.1 16.4 5.2L16.1 7.8H7.9L7.6 5.2Z" fill="#0b1120" fill-opacity="0.9" />
+          <rect x="8.6" y="9.6" width="6.8" height="6.8" rx="1" fill="#0f172a" fill-opacity="0.26" />
+          <rect x="8.2" y="19.2" width="7.6" height="1.1" rx="0.4" fill="#fb7185" />
         </svg>
       </span>
     </span>
@@ -182,6 +160,7 @@ function buildBusTooltipHtml(bus: BusState): string {
   const headline = routeBadge
     ? `<span style="display:inline-flex;align-items:center;gap:5px;"><span style="background:rgba(34,211,238,0.18);border:1px solid rgba(34,211,238,0.45);color:#67e8f9;font-family:'IBM Plex Mono',monospace;font-weight:700;font-size:10.5px;padding:0.5px 4px;border-radius:4px;">${escapeTooltipHtml(routeBadge)}</span><span style="font-family:'IBM Plex Mono',monospace;font-weight:600;font-size:10.5px;color:#e2e8f0;">${escapeTooltipHtml(bus.vehicleLabel || bus.operatorCode)}</span></span>`
     : `<span style="font-family:'IBM Plex Mono',monospace;font-weight:600;font-size:11px;color:#f8fafc;">${escapeTooltipHtml(bus.serviceNumber)}</span>`;
+  const speedText = bus.speedKmh > 0 ? `${bus.speedKmh} km/h` : 'Live GPS';
   const sponsorLine = bus.sponsor
     ? `<div style="font-size:10px;color:${bus.sponsor.color};margin-top:2px;font-weight:600;">AD · ${escapeTooltipHtml(bus.sponsor.brandName)}${bus.sponsor.tagline ? ` — ${escapeTooltipHtml(bus.sponsor.tagline)}` : ''}${bus.sponsor.bidAmount ? ` (₹${bus.sponsor.bidAmount.toLocaleString('en-IN')})` : ''}</div>`
     : '';
@@ -189,7 +168,7 @@ function buildBusTooltipHtml(bus: BusState): string {
     <div style="min-width:152px;line-height:1.3;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
         ${headline}
-        <span style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#94a3b8;">${bus.speedKmh} km/h</span>
+        <span style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#94a3b8;">${speedText}</span>
       </div>
       <div style="font-size:11px;color:#cbd5e1;margin-top:2px;">${escapeTooltipHtml(bus.operatorName)}${escapeTooltipHtml(kindTag)}</div>
       <div style="font-size:10px;color:${sourceColor};margin-top:2px;font-weight:500;">${sourceLabel}</div>
@@ -198,103 +177,46 @@ function buildBusTooltipHtml(bus: BusState): string {
   `;
 }
 
-const PRIMARY_HUB_CODES = new Set([
-  'IXJ', 'DEL', 'LKO', 'GAU', 'CCU', 'BBI', 'BZA', 'MAA', 'BLR', 'COK', 'BOM', 'AMD', 'HYD', 'NAG',
-]);
-
-const HUB_TOOLTIP_DIRECTION: Record<string, { dir: L.Direction; offset: [number, number] }> = {
-  IXJ: { dir: 'top', offset: [0, -6] },
-  ATQ: { dir: 'left', offset: [-6, 0] },
-  LDH: { dir: 'left', offset: [-6, 0] },
-  IXC: { dir: 'right', offset: [6, 0] },
-  SML: { dir: 'right', offset: [6, 0] },
-  MNL: { dir: 'top', offset: [0, -6] },
-  DEL: { dir: 'right', offset: [6, -2] },
-  GGN: { dir: 'left', offset: [-6, 0] },
-  JAI: { dir: 'left', offset: [-6, 0] },
-  AGR: { dir: 'bottom', offset: [0, 6] },
-  GWL: { dir: 'left', offset: [-6, 0] },
-  LKO: { dir: 'top', offset: [0, -6] },
-  CNB: { dir: 'bottom', offset: [0, 6] },
-  VNS: { dir: 'bottom', offset: [0, 6] },
-  PAT: { dir: 'top', offset: [0, -6] },
-  IXB: { dir: 'top', offset: [0, -6] },
-  GAU: { dir: 'right', offset: [6, 0] },
-  DHN: { dir: 'bottom', offset: [0, 6] },
-  CCU: { dir: 'right', offset: [6, 0] },
-  BBI: { dir: 'right', offset: [6, 0] },
-  RPR: { dir: 'bottom', offset: [0, 6] },
-  NAG: { dir: 'top', offset: [0, -6] },
-  ISK: { dir: 'top', offset: [0, -6] },
-  UDR: { dir: 'left', offset: [-6, 0] },
-  AMD: { dir: 'left', offset: [-6, 0] },
-  BDQ: { dir: 'right', offset: [6, 0] },
-  STV: { dir: 'left', offset: [-6, 0] },
-  BOM: { dir: 'left', offset: [-6, 0] },
-  PNQ: { dir: 'bottom', offset: [0, 6] },
-  GOA: { dir: 'left', offset: [-6, 0] },
-  IXE: { dir: 'left', offset: [-6, 0] },
-  COK: { dir: 'left', offset: [-6, 0] },
-  TRV: { dir: 'left', offset: [-6, 0] },
-  CAPE: { dir: 'bottom', offset: [0, 6] },
-  IXM: { dir: 'right', offset: [6, 0] },
-  SLM: { dir: 'right', offset: [6, 0] },
-  BLR: { dir: 'left', offset: [-6, 0] },
-  MAA: { dir: 'right', offset: [6, 0] },
-  HYD: { dir: 'top', offset: [0, -6] },
-  BZA: { dir: 'right', offset: [7, 2] },
-  VSKP: { dir: 'right', offset: [6, -2] },
-  ELR: { dir: 'top', offset: [0, -6] },
-  GNT: { dir: 'bottom', offset: [0, 6] },
-  NLR: { dir: 'right', offset: [6, 0] },
-  RJY: { dir: 'top', offset: [0, -6] },
-  LNV: { dir: 'top', offset: [0, -6] },
-  SRPT: { dir: 'top', offset: [0, -6] },
-  VLR: { dir: 'top', offset: [0, -6] },
-  KGI: { dir: 'bottom', offset: [0, 6] },
-  KRN: { dir: 'left', offset: [-6, 0] },
-  ATP: { dir: 'left', offset: [-6, 0] },
-  SLP: { dir: 'top', offset: [0, -6] },
-};
-
-// Offset cluster badges cleanly apart across all 6 regions at nationwide zoom
+// Offset cluster badges cleanly apart across all 6 regions without colliding
 const CLUSTER_BADGE_OFFSET: Record<string, [number, number]> = {
-  // North
-  chandigarh: [0.65, -0.55],
-  delhi: [0.25, -0.35],
-  jaipur: [-0.35, -1.35],
-  lucknow: [0.35, 0.85],
-  // West
-  ahmedabad: [0.35, -2.15],
-  surat: [-0.25, -1.85],
-  mumbai: [-0.05, -2.25],
-  pune: [-1.35, -0.95],
-  // Central
-  indore: [0.15, 0.55],
-  nagpur: [0.25, 0.65],
-  // East
+  srinagar: [0.35, -0.15],
+  chandigarh: [0.4, -0.55],
+  delhi: [-0.05, -0.85],
+  jaipur: [-0.3, -1.75],
+  lucknow: [1.1, 1.05],
+  varanasi: [-0.45, -0.35],
+  patna: [0.45, 1.3],
+  ahmedabad: [0.75, -2.85],
+  surat: [-0.25, -1.55],
+  mumbai: [-0.15, -1.65],
+  pune: [-1.15, -0.95],
+  indore: [-0.25, -0.55],
+  bhopal: [0.55, 1.15],
+  nagpur: [-0.35, 1.2],
   kolkata: [0.35, 0.65],
-  bhubaneswar: [-0.45, 0.75],
-  // Northeast
-  guwahati: [0.3, 0.15],
-  // South
-  hyderabad: [0.25, 0.65],
-  vijayawada: [-0.45, 1.55],
-  bengaluru: [0.15, -1.95],
-  chennai: [-0.25, 1.95],
-  kochi: [-0.55, -0.95],
+  bhubaneswar: [0.35, 1.25],
+  guwahati: [0.35, 0.35],
+  hyderabad: [0.45, -0.25],
+  vijayawada: [-0.15, 1.9],
+  bengaluru: [-0.25, -2.65],
+  chennai: [-0.25, 2.7],
+  kochi: [-0.65, -1.1],
 };
 
 const CLUSTER_SHORT_CODES: Record<string, string> = {
+  srinagar: 'SXR',
   chandigarh: 'CHD',
   delhi: 'DEL',
   jaipur: 'JAI',
   lucknow: 'LKO',
+  varanasi: 'VNS',
+  patna: 'PAT',
   ahmedabad: 'AMD',
   surat: 'STV',
   mumbai: 'BOM',
   pune: 'PNQ',
   indore: 'IDR',
+  bhopal: 'BPL',
   nagpur: 'NAG',
   kolkata: 'CCU',
   bhubaneswar: 'BBI',
@@ -306,19 +228,19 @@ const CLUSTER_SHORT_CODES: Record<string, string> = {
   kochi: 'COK',
 };
 
-const CLUSTER_HUB_CODES = new Set([
-  'IXC', 'DEL', 'JAI', 'LKO',
-  'AMD', 'STV', 'BOM', 'PNQ',
-  'IDR', 'NAG',
-  'CCU', 'BBI',
-  'GAU',
-  'HYD', 'BZA', 'BLR', 'MAA', 'COK',
-]);
+interface DeadReckonState {
+  baseLat: number;
+  baseLng: number;
+  syncedAtMs: number;
+  headingDeg: number;
+  speedKmh: number;
+}
 
 export function RadarMap({
   busesRef,
   busesSnapshot,
   selectedBusId,
+  selectedRouteShape,
   filterSource,
   modeFilter,
   searchQuery,
@@ -338,17 +260,18 @@ export function RadarMap({
   const mapRef = useRef<L.Map | null>(null);
   const markersRef = useRef<Map<string, L.Marker>>(new Map());
   const markerMetaRef = useRef<Map<string, string>>(new Map());
-  const activeBusIdsRef = useRef<Set<string>>(new Set());
-  const corridorLinesRef = useRef<Map<string, L.Polyline>>(new Map());
-  const highwayLayerRef = useRef<L.LayerGroup | null>(null);
-  const cityRoutesLayerRef = useRef<L.LayerGroup | null>(null);
-  const primaryHubLayerRef = useRef<L.LayerGroup | null>(null);
-  const clusterHubLabelsLayerRef = useRef<L.LayerGroup | null>(null);
-  const secondaryHubLayerRef = useRef<L.LayerGroup | null>(null);
+  const markerTooltipSigRef = useRef<Map<string, string>>(new Map());
+  const deadReckonRef = useRef<Map<string, DeadReckonState>>(new Map());
+  const clusterPointsRef = useRef<L.Point[]>([]);
+  const clusterSigRef = useRef<string>('');
+  const selectedRouteLayerRef = useRef<L.LayerGroup | null>(null);
   const clusterLayerRef = useRef<L.LayerGroup | null>(null);
   const nearbyLayerRef = useRef<L.LayerGroup | null>(null);
+  const isInteractingRef = useRef(false);
 
-  const initialZoom = typeof window !== 'undefined' && window.innerWidth < 640 ? 3.75 : 4.75;
+  const isMobileViewport = typeof window !== 'undefined' && window.innerWidth < 640;
+  const initialZoom = isMobileViewport ? 4 : 5;
+  const initialCenter: [number, number] = isMobileViewport ? [22.0, 80.5] : [22.2, 79.8];
 
   const [viewState, setViewState] = useState<{ zoom: number; tick: number }>({
     zoom: initialZoom,
@@ -372,116 +295,75 @@ export function RadarMap({
     if (!containerRef.current || mapRef.current) return;
 
     const map = L.map(containerRef.current, {
-      center: [22.3, 80.2],
+      center: initialCenter,
       zoom: initialZoom,
-      zoomSnap: 0.25,
-      minZoom: 3.5,
+      zoomSnap: 1,
+      zoomDelta: 1,
+      minZoom: 4,
       maxZoom: 15,
       zoomControl: false,
       preferCanvas: true,
+      fadeAnimation: true,
+      markerZoomAnimation: false,
     });
 
-    // Free Esri Dark Gray Canvas basemap (no API key required)
+    // Dedicated panes so real national highways sit crisply between dark base & labels
+    const highwayPane = map.createPane('highwayPane');
+    highwayPane.style.zIndex = '240';
+    highwayPane.style.pointerEvents = 'none';
+    highwayPane.className = 'leaflet-pane leaflet-highway-pane';
+
+    const refPane = map.createPane('referencePane');
+    refPane.style.zIndex = '260';
+    refPane.style.pointerEvents = 'none';
+
     L.tileLayer(
       'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
       {
         maxZoom: 16,
         opacity: 1,
+        updateWhenZooming: false,
+        updateWhenIdle: true,
+        keepBuffer: 3,
         attribution: 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ',
       }
     ).addTo(map);
 
-    // Subtle highway & border reference overlay
+    // Real, pixel-aligned pan-India National Highway road network (zero dummy/misaligned lines)
     L.tileLayer(
-      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
       {
+        pane: 'highwayPane',
         maxZoom: 16,
-        opacity: 0.32,
+        opacity: 0.72,
+        updateWhenZooming: false,
+        updateWhenIdle: true,
+        keepBuffer: 2,
       }
     ).addTo(map);
 
-    // Intercity highway corridor lines (hidden in City Buses mode so urban routes stay crisp)
-    const highwayLayer = L.layerGroup().addTo(map);
-    const lines = new Map<string, L.Polyline>();
-    for (const corridor of COMPUTED_CORRIDORS) {
-      L.polyline(corridor.points, {
-        color: '#05080f',
-        weight: 5.5,
-        opacity: 0.72,
-        interactive: false,
-      }).addTo(highwayLayer);
-
-      const line = L.polyline(corridor.points, {
-        color: corridor.color,
-        weight: 2.2,
-        opacity: 0.56,
-        smoothFactor: 1.2,
-        interactive: false,
-      }).addTo(highwayLayer);
-      lines.set(corridor.id, line);
-    }
-    highwayLayerRef.current = highwayLayer;
-    corridorLinesRef.current = lines;
-
-    // Local arterial city routes layer (added only when zoomed into a city)
-    const cityRoutesLayer = L.layerGroup();
-    for (const route of COMPUTED_CITY_ROUTES) {
-      L.polyline(route.points, {
-        color: route.color,
-        weight: 2,
-        opacity: 0.52,
-        dashArray: '4 4',
-        interactive: false,
-      }).addTo(cityRoutesLayer);
-    }
-    cityRoutesLayerRef.current = cityRoutesLayer;
-
-    // Zoom-aware major hub labels (cluster hub tooltips are suppressed when cluster badges are shown)
-    const primaryLayer = L.layerGroup().addTo(map);
-    const clusterHubLabelsLayer = L.layerGroup();
-    const secondaryLayer = L.layerGroup();
-    const seenCities = new Set<string>();
-    for (const corridor of COMPUTED_CORRIDORS) {
-      for (const stop of corridor.stops) {
-        if (!stop.isMajorHub) continue;
-        const key = `${stop.shortCode}`;
-        if (seenCities.has(key)) continue;
-        seenCities.add(key);
-
-        const isPrimary = PRIMARY_HUB_CODES.has(stop.shortCode);
-        const isClusterHub = CLUSTER_HUB_CODES.has(stop.shortCode);
-        const dot = L.circleMarker([stop.lat, stop.lng], {
-          radius: isPrimary ? 3.8 : 2.8,
-          color: '#070b12',
-          weight: 1.5,
-          fillColor: isPrimary ? '#e2e8f0' : '#94a3b8',
-          fillOpacity: 0.92,
-          interactive: false,
-        });
-
-        const shortName = stop.name.split(' ')[0];
-        const placement = HUB_TOOLTIP_DIRECTION[stop.shortCode] ?? {
-          dir: 'top' as L.Direction,
-          offset: [0, -6] as [number, number],
-        };
-        dot.bindTooltip(shortName, {
-          permanent: true,
-          direction: placement.dir,
-          offset: placement.offset,
-          className: 'city-label-tooltip',
-        });
-        if (isClusterHub) {
-          dot.addTo(clusterHubLabelsLayer);
-        } else {
-          dot.addTo(isPrimary ? primaryLayer : secondaryLayer);
-        }
+    L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+      {
+        pane: 'referencePane',
+        maxZoom: 16,
+        opacity: 0.42,
+        updateWhenZooming: false,
+        updateWhenIdle: true,
+        keepBuffer: 2,
       }
-    }
-    primaryHubLayerRef.current = primaryLayer;
-    clusterHubLabelsLayerRef.current = clusterHubLabelsLayer;
-    secondaryHubLayerRef.current = secondaryLayer;
+    ).addTo(map);
 
-    const syncLabelAndRouteLayers = () => {
+    selectedRouteLayerRef.current = L.layerGroup().addTo(map);
+    clusterLayerRef.current = L.layerGroup().addTo(map);
+    nearbyLayerRef.current = L.layerGroup().addTo(map);
+
+    const onStartMove = () => {
+      isInteractingRef.current = true;
+    };
+
+    const syncViewportState = () => {
+      isInteractingRef.current = false;
       const z = map.getZoom();
       setViewState((prev) => ({ zoom: z, tick: prev.tick + 1 }));
       const b = map.getBounds();
@@ -494,12 +376,11 @@ export function RadarMap({
       });
     };
 
-    map.on('zoomend', syncLabelAndRouteLayers);
-    map.on('moveend', syncLabelAndRouteLayers);
-    syncLabelAndRouteLayers();
-
-    clusterLayerRef.current = L.layerGroup().addTo(map);
-    nearbyLayerRef.current = L.layerGroup().addTo(map);
+    map.on('zoomstart', onStartMove);
+    map.on('movestart', onStartMove);
+    map.on('zoomend', syncViewportState);
+    map.on('moveend', syncViewportState);
+    syncViewportState();
 
     mapRef.current = map;
     onMapReady?.({
@@ -507,114 +388,55 @@ export function RadarMap({
       zoomOut: () => map.zoomOut(),
     });
 
-    // Smooth 60 FPS requestAnimationFrame bus movement
-    // Performance optimization: only advance & mutate DOM markers for currently mounted/visible buses
-    // (city buses are culled when zoomed out or outside the viewport bounds).
-    let rafId = 0;
-    let lastTime = performance.now();
-
-    const step = (now: number) => {
-      const dtSec = Math.min(0.12, (now - lastTime) / 1000);
-      lastTime = now;
-
-      if (isPlayingRef.current && dtSec > 0) {
-        const list = busesRef.current;
-        const activeIds = activeBusIdsRef.current;
-        for (let i = 0; i < list.length; i++) {
-          const b = list[i];
-          // Keep real GTFS-RT GPS vehicles anchored to live coordinates from the server feed
-          if (b.id.startsWith('live-')) {
-            continue;
-          }
-          // Skip animating offscreen / zoomed-out city buses for silky 60fps on mobile
-          if (b.serviceKind === 'city' && !activeIds.has(b.id)) {
-            continue;
-          }
-          const updated = advanceBusPosition(b, dtSec, simSpeedRef.current);
-          list[i] = updated;
-          const marker = markersRef.current.get(updated.id);
-          if (marker) {
-            marker.setLatLng([updated.position.lat, updated.position.lng]);
-            const el = marker.getElement();
-            const rotor = el?.querySelector('.bus-marker-rotor') as HTMLElement | null;
-            if (rotor) {
-              rotor.style.transform = `rotate(${updated.headingDeg.toFixed(1)}deg)`;
-            }
-          }
-        }
-      }
-
-      rafId = requestAnimationFrame(step);
-    };
-    rafId = requestAnimationFrame(step);
-
     return () => {
-      cancelAnimationFrame(rafId);
       map.remove();
       mapRef.current = null;
       markersRef.current.clear();
       markerMetaRef.current.clear();
+      markerTooltipSigRef.current.clear();
+      deadReckonRef.current.clear();
+      clusterSigRef.current = '';
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Toggle highway lines, local city arterial routes, and hub labels cleanly by zoom + mode
+  // Draw real GTFS road shape polyline when a bus is selected
   useEffect(() => {
-    const map = mapRef.current;
-    const highwayLayer = highwayLayerRef.current;
-    const cityRoutes = cityRoutesLayerRef.current;
-    const primaryLayer = primaryHubLayerRef.current;
-    const clusterHubLabels = clusterHubLabelsLayerRef.current;
-    const secondaryLayer = secondaryHubLayerRef.current;
-    if (!map || !cityRoutes || !highwayLayer || !primaryLayer || !clusterHubLabels || !secondaryLayer) {
-      return;
-    }
+    const layer = selectedRouteLayerRef.current;
+    if (!layer) return;
+    layer.clearLayers();
+    if (!selectedRouteShape || selectedRouteShape.length < 2) return;
 
-    const z = viewState.zoom;
-    const showHighways = modeFilter !== 'city';
-    const showCityDetail = z >= CITY_ZOOM_THRESHOLD && modeFilter !== 'intercity';
-    const showClusters = z < CITY_ZOOM_THRESHOLD && modeFilter !== 'intercity';
+    L.polyline(selectedRouteShape, {
+      color: '#05080f',
+      weight: 6.5,
+      opacity: 0.82,
+      interactive: false,
+    }).addTo(layer);
 
-    if (showHighways) {
-      if (!map.hasLayer(highwayLayer)) map.addLayer(highwayLayer);
-    } else {
-      if (map.hasLayer(highwayLayer)) map.removeLayer(highwayLayer);
-    }
-
-    if (showCityDetail) {
-      if (!map.hasLayer(cityRoutes)) map.addLayer(cityRoutes);
-    } else {
-      if (map.hasLayer(cityRoutes)) map.removeLayer(cityRoutes);
-    }
-
-    if (z < CITY_ZOOM_THRESHOLD) {
-      if (!map.hasLayer(primaryLayer)) map.addLayer(primaryLayer);
-    } else {
-      if (map.hasLayer(primaryLayer)) map.removeLayer(primaryLayer);
-    }
-
-    if (z >= 6.25 && z < CITY_ZOOM_THRESHOLD) {
-      if (!map.hasLayer(secondaryLayer)) map.addLayer(secondaryLayer);
-    } else {
-      if (map.hasLayer(secondaryLayer)) map.removeLayer(secondaryLayer);
-    }
-
-    // Only show static city labels for the 7 cluster cities when cluster badges are hidden
-    if (z < CITY_ZOOM_THRESHOLD && !showClusters) {
-      if (!map.hasLayer(clusterHubLabels)) map.addLayer(clusterHubLabels);
-    } else {
-      if (map.hasLayer(clusterHubLabels)) map.removeLayer(clusterHubLabels);
-    }
-  }, [viewState.zoom, modeFilter]);
+    L.polyline(selectedRouteShape, {
+      color: '#38bdf8',
+      weight: 3.2,
+      opacity: 0.96,
+      smoothFactor: 1.0,
+      interactive: false,
+    }).addTo(layer);
+  }, [selectedRouteShape]);
 
   // Render glowing city cluster badges when zoomed out & city buses are enabled
   useEffect(() => {
+    const map = mapRef.current;
     const layer = clusterLayerRef.current;
-    if (!layer) return;
-    layer.clearLayers();
-
+    if (!layer || !map) return;
     const showClusters = viewState.zoom < CITY_ZOOM_THRESHOLD && modeFilter !== 'intercity';
-    if (!showClusters) return;
+    if (!showClusters) {
+      if (clusterSigRef.current !== 'hidden') {
+        layer.clearLayers();
+        clusterPointsRef.current = [];
+        clusterSigRef.current = 'hidden';
+      }
+      return;
+    }
 
     const matchingCityBuses = filterBuses(busesRef.current, filterSource, searchQuery, 'city');
     const useStableTotals =
@@ -624,10 +446,22 @@ export function RadarMap({
       useStableTotals ? liveCityCounts : undefined
     ).filter((c) => c.count > 0);
 
+    const nextSig = `${viewState.zoom <= 6 ? 'o1' : 'o0'}|${clusters.map((c) => `${c.id}:${c.count}`).join(',')}`;
+    // Always refresh screen-space cluster collision points without churning DOM when unchanged
+    clusterPointsRef.current = clusters.map((cluster) => {
+      const offset = CLUSTER_BADGE_OFFSET[cluster.id] ?? [0, 0];
+      const lat = viewState.zoom <= 6 ? cluster.center[0] + offset[0] : cluster.center[0];
+      const lng = viewState.zoom <= 6 ? cluster.center[1] + offset[1] : cluster.center[1];
+      return map.latLngToContainerPoint([lat, lng]);
+    });
+    if (nextSig === clusterSigRef.current) return;
+    clusterSigRef.current = nextSig;
+    layer.clearLayers();
+
     for (const cluster of clusters) {
       const offset = CLUSTER_BADGE_OFFSET[cluster.id] ?? [0, 0];
-      const lat = viewState.zoom <= 6.5 ? cluster.center[0] + offset[0] : cluster.center[0];
-      const lng = viewState.zoom <= 6.5 ? cluster.center[1] + offset[1] : cluster.center[1];
+      const lat = viewState.zoom <= 6 ? cluster.center[0] + offset[0] : cluster.center[0];
+      const lng = viewState.zoom <= 6 ? cluster.center[1] + offset[1] : cluster.center[1];
 
       const shortCode = CLUSTER_SHORT_CODES[cluster.id] ?? cluster.name.slice(0, 3).toUpperCase();
       const countText = cluster.count.toLocaleString('en-IN');
@@ -653,7 +487,7 @@ export function RadarMap({
       const unit = cluster.count === 1 ? 'city bus' : 'city buses';
       const marker = L.marker([lat, lng], {
         icon,
-        zIndexOffset: 650,
+        zIndexOffset: 720,
         alt: `${cluster.name} city buses cluster, ${countText} ${unit}. Click to zoom in.`,
         title: `${cluster.name} • ${countText} ${unit}`,
       });
@@ -666,50 +500,126 @@ export function RadarMap({
           `${cluster.name} • ${countText} ${unit} (${cluster.operatorName})`
         );
     }
-  }, [busesSnapshot, filterSource, modeFilter, searchQuery, viewState.zoom, busesRef, liveCityCounts]);
+  }, [busesSnapshot, filterSource, modeFilter, searchQuery, viewState.zoom, viewState.tick, busesRef, liveCityCounts]);
 
-  // Sync visible bus markers (viewport-culling city buses for 60fps performance)
+  // Sync visible bus markers with deterministic screen-space decluttering so icons never pile up clumsily
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
     const filtered = filterBuses(busesRef.current, filterSource, searchQuery, modeFilter);
-    const bounds = map.getBounds().pad(0.18);
+    const bounds = map.getBounds().pad(0.2);
     const showIndividualCity = viewState.zoom >= CITY_ZOOM_THRESHOLD && modeFilter !== 'intercity';
+    const isCompact = viewState.zoom < COMPACT_MARKER_ZOOM;
+    const minSpacingPx = getMinSpacingPx(viewState.zoom);
+    const minSpacing2 = minSpacingPx * minSpacingPx;
+    const showRoutePill = viewState.zoom >= CITY_ROUTE_PILL_ZOOM;
+    const now = Date.now();
 
-    const visible = filtered.filter((bus) => {
-      if (bus.serviceKind === 'intercity') return true;
-      if (!showIndividualCity) return false;
+    // Candidate buses inside viewport
+    const candidates = filtered.filter((bus) => {
+      if (bus.id === selectedBusId) return true;
+      if (bus.serviceKind === 'city' && !showIndividualCity) return false;
       return bounds.contains([bus.position.lat, bus.position.lng]);
     });
 
+    // Stable priority order: selected > sponsored > live_gps > deterministic ID hash
+    candidates.sort((a, b) => {
+      if (a.id === selectedBusId) return -1;
+      if (b.id === selectedBusId) return 1;
+      const aSp = a.sponsor ? 1 : 0;
+      const bSp = b.sponsor ? 1 : 0;
+      if (aSp !== bSp) return bSp - aSp;
+      const aLive = a.tier === 'live_gps' ? 1 : 0;
+      const bLive = b.tier === 'live_gps' ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      return hashStableId(a.id) - hashStableId(b.id);
+    });
+
+    const visible: BusState[] = [];
+    const placedPoints: L.Point[] = [];
+    const dodgeClusters = viewState.zoom < 7 && clusterPointsRef.current.length > 0;
+    const maxMarkers = typeof window !== 'undefined' && window.innerWidth < 640 ? 155 : 280;
+
+    for (const bus of candidates) {
+      const isHighPriority = bus.id === selectedBusId || Boolean(bus.sponsor);
+      if (!isHighPriority && visible.length >= maxMarkers) continue;
+      const pt = map.latLngToContainerPoint([bus.position.lat, bus.position.lng]);
+
+      if (!isHighPriority && minSpacingPx > 0) {
+        let tooClose = false;
+        if (dodgeClusters) {
+          for (let i = 0; i < clusterPointsRef.current.length; i++) {
+            const cp = clusterPointsRef.current[i];
+            const dx = pt.x - cp.x;
+            const dy = pt.y - cp.y;
+            if (Math.abs(dx) < 32 && Math.abs(dy) < 14) {
+              tooClose = true;
+              break;
+            }
+          }
+        }
+        if (!tooClose) {
+          for (let i = 0; i < placedPoints.length; i++) {
+            const p = placedPoints[i];
+            const dx = pt.x - p.x;
+            const dy = pt.y - p.y;
+            if (dx * dx + dy * dy < minSpacing2) {
+              tooClose = true;
+              break;
+            }
+          }
+        }
+        if (tooClose) continue;
+      }
+
+      visible.push(bus);
+      placedPoints.push(pt);
+    }
+
     const visibleIds = new Set(visible.map((b) => b.id));
-    activeBusIdsRef.current = visibleIds;
-    const now = Date.now();
 
     for (const [id, marker] of markersRef.current.entries()) {
       if (!visibleIds.has(id)) {
         map.removeLayer(marker);
         markersRef.current.delete(id);
         markerMetaRef.current.delete(id);
+        markerTooltipSigRef.current.delete(id);
+        deadReckonRef.current.delete(id);
       }
     }
-
-    const showRoutePill = viewState.zoom >= CITY_ROUTE_PILL_ZOOM;
 
     for (const bus of visible) {
       const isSelected = bus.id === selectedBusId;
       const isCity = bus.serviceKind === 'city';
       const recentlySwapped = Boolean(bus.liveryUpdatedAt && now - bus.liveryUpdatedAt < 900);
+      const useCompact = isCompact && !isSelected && !bus.sponsor;
       const pillFlag = showRoutePill && isCity ? 'p1' : 'p0';
-      const signature = `${bus.serviceKind}|${bus.dataSource}|${bus.routeNumber ?? ''}|${pillFlag}|${bus.sponsor?.color ?? ''}|${bus.sponsor?.brandName ?? ''}|${bus.sponsor?.tagline ?? ''}|${bus.sponsor?.bidAmount ?? ''}|${isSelected ? '1' : '0'}|${bus.liveryUpdatedAt ?? 0}`;
+      const signature = `${bus.serviceKind}|${bus.dataSource}|${bus.routeNumber ?? ''}|${pillFlag}|${useCompact ? 'c1' : 'c0'}|${bus.sponsor?.color ?? ''}|${bus.sponsor?.brandName ?? ''}|${isSelected ? '1' : '0'}|${bus.liveryUpdatedAt ?? 0}`;
+      const tooltipSig = `${bus.speedKmh}|${bus.dataSource}|${bus.sponsor?.brandName ?? ''}|${bus.sponsor?.bidAmount ?? 0}`;
       const existing = markersRef.current.get(bus.id);
-      const iconDim = isCity ? 26 : 34;
+      const iconDim = useCompact ? 18 : isCity ? 24 : 28;
+
+      // Refresh authoritative dead-reckoning anchor whenever server coords shift
+      const prevAnchor = deadReckonRef.current.get(bus.id);
+      if (
+        !prevAnchor ||
+        Math.abs(prevAnchor.baseLat - bus.position.lat) > 0.00015 ||
+        Math.abs(prevAnchor.baseLng - bus.position.lng) > 0.00015
+      ) {
+        deadReckonRef.current.set(bus.id, {
+          baseLat: bus.position.lat,
+          baseLng: bus.position.lng,
+          syncedAtMs: now,
+          headingDeg: bus.headingDeg,
+          speedKmh: bus.speedKmh,
+        });
+      }
 
       if (!existing) {
         const icon = L.divIcon({
           className: 'bus-marker-wrap',
-          html: buildBusMarkerHtml(bus, isSelected, recentlySwapped, showRoutePill),
+          html: buildBusMarkerHtml(bus, isSelected, recentlySwapped, showRoutePill, useCompact),
           iconSize: [iconDim, iconDim],
           iconAnchor: [iconDim / 2, iconDim / 2],
         });
@@ -721,7 +631,7 @@ export function RadarMap({
         });
         marker.bindTooltip(buildBusTooltipHtml(bus), {
           direction: 'top',
-          offset: [0, isCity ? -14 : -14],
+          offset: [0, useCompact ? -8 : -13],
           className: 'bus-hover-tooltip',
           opacity: 0.98,
         });
@@ -730,15 +640,19 @@ export function RadarMap({
         marker.getElement()?.setAttribute('aria-label', getBusAccessibleLabel(bus));
         markersRef.current.set(bus.id, marker);
         markerMetaRef.current.set(bus.id, signature);
+        markerTooltipSigRef.current.set(bus.id, tooltipSig);
       } else {
         existing.setLatLng([bus.position.lat, bus.position.lng]);
-        existing.setTooltipContent(buildBusTooltipHtml(bus));
+        if (markerTooltipSigRef.current.get(bus.id) !== tooltipSig) {
+          existing.setTooltipContent(buildBusTooltipHtml(bus));
+          markerTooltipSigRef.current.set(bus.id, tooltipSig);
+        }
         existing.setZIndexOffset(isSelected ? 1000 : bus.sponsor ? 320 : isCity ? 200 : 120);
 
         if (markerMetaRef.current.get(bus.id) !== signature) {
           const icon = L.divIcon({
             className: 'bus-marker-wrap',
-            html: buildBusMarkerHtml(bus, isSelected, recentlySwapped, showRoutePill),
+            html: buildBusMarkerHtml(bus, isSelected, recentlySwapped, showRoutePill, useCompact),
             iconSize: [iconDim, iconDim],
             iconAnchor: [iconDim / 2, iconDim / 2],
           });
@@ -750,21 +664,34 @@ export function RadarMap({
     }
   }, [busesSnapshot, selectedBusId, filterSource, modeFilter, searchQuery, viewState, busesRef]);
 
-  // Highlight selected bus corridor / dim others gently
+  // Smooth, low-overhead dead-reckoning glide for visible moving buses (paused during drag/zoom)
   useEffect(() => {
-    const selectedBus = busesRef.current.find((b) => b.id === selectedBusId) ?? null;
-    for (const [corridorId, line] of corridorLinesRef.current.entries()) {
-      if (modeFilter === 'city') {
-        line.setStyle({ opacity: 0.14, weight: 1.4 });
-      } else if (!selectedBus) {
-        line.setStyle({ opacity: 0.56, weight: 2.2 });
-      } else if (selectedBus.serviceKind === 'intercity' && corridorId === selectedBus.corridorId) {
-        line.setStyle({ opacity: 0.94, weight: 3.6 });
-      } else {
-        line.setStyle({ opacity: 0.18, weight: 1.5 });
+    const interval = window.setInterval(() => {
+      const map = mapRef.current;
+      if (!map || !isPlayingRef.current || isInteractingRef.current) return;
+      const now = Date.now();
+      const speedMult = simSpeedRef.current;
+      const bounds = map.getBounds();
+
+      for (const [id, marker] of markersRef.current.entries()) {
+        const anchor = deadReckonRef.current.get(id);
+        if (!anchor || anchor.speedKmh <= 1) continue;
+        if (!bounds.contains([anchor.baseLat, anchor.baseLng])) continue;
+        const elapsedSec = ((now - anchor.syncedAtMs) / 1000) * speedMult;
+        if (elapsedSec <= 0.6) continue;
+        const projected = projectDeadReckoningPosition(
+          { lat: anchor.baseLat, lng: anchor.baseLng },
+          anchor.headingDeg,
+          anchor.speedKmh,
+          elapsedSec,
+          90
+        );
+        marker.setLatLng([projected.lat, projected.lng]);
       }
-    }
-  }, [selectedBusId, modeFilter, busesRef]);
+    }, 1800);
+
+    return () => window.clearInterval(interval);
+  }, []);
 
   // Draw Nearby Radar range ring & user pin
   useEffect(() => {

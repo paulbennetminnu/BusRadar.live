@@ -8,6 +8,20 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  INDIA_GTFS_CATALOG_URLS,
+  type IndiaGtfsCatalog,
+  type ScheduleFeedConfig,
+  isAllowedGtfsUrl,
+  resolveConfiguredScheduleFeeds,
+} from './src/utils/gtfsCatalog.ts';
+import {
+  type GtfsFeedDataset,
+  computeActiveGtfsVehicles,
+  getGtfsNetworkTracks,
+  getGtfsTripRouteInfo,
+  loadAndCacheGtfsFeed,
+} from './src/utils/gtfsScheduleEngine.ts';
+import {
   getRazorpayCredentials,
   inrToPaise,
   isValidRazorpayOrderId,
@@ -171,9 +185,15 @@ interface LiveVehicle {
   serviceNumber: string;
   routeNumber?: string;
   rawRouteId?: string;
+  tripId?: string;
+  shapeId?: string;
   vehicleLabel?: string;
   originName?: string;
   destinationName?: string;
+  prevStopName?: string;
+  nextStopName?: string;
+  scheduleStatus?: 'en_route' | 'at_stop';
+  tier: 'live_gps' | 'schedule_estimated';
   stopsCount?: number;
   depot?: string;
   operatorCode: string;
@@ -548,6 +568,7 @@ interface FeedStatusItem {
   id: string;
   label: string;
   region: string;
+  tier?: 'live_gps' | 'schedule_estimated' | 'rider_confirmed';
   configured: boolean;
   connected: boolean;
   vehicleCount: number;
@@ -888,8 +909,16 @@ function parseServerOriginDest(rawQ: string): { origin: string; destination: str
   return null;
 }
 
-// ── Live GTFS-RT Aggregator State ──────────────────────────────────────────
+// ── Live GTFS-RT (Tier 1) + Static GTFS Schedule-Estimated (Tier 2) State ───
+const CATALOG_REFRESH_MS = 12 * 60 * 60 * 1000;
 const liveByFeed = new Map<string, LiveVehicle[]>();
+const gtfsDatasets = new Map<string, GtfsFeedDataset>();
+let gtfsCatalog: IndiaGtfsCatalog | null = null;
+let configuredScheduleFeeds: ScheduleFeedConfig[] = resolveConfiguredScheduleFeeds(null);
+let scheduleFeedStatuses: FeedStatusItem[] = [];
+let scheduleLoadInFlight: Promise<void> | null = null;
+let lastCatalogRefreshAt = 0;
+
 let cachedAllVehicles: LiveVehicle[] = [];
 let cachedNationalSample: LiveVehicle[] = [];
 let cachedFeedStatuses: FeedStatusItem[] = [];
@@ -899,6 +928,160 @@ let lastFeedRefreshAt = 0;
 let refreshInFlight: Promise<void> | null = null;
 let totalIndexedVehicles = 0;
 let totalMovingVehicles = 0;
+
+async function refreshIndiaGtfsCatalogAndSchedules(): Promise<void> {
+  if (scheduleLoadInFlight) return scheduleLoadInFlight;
+  scheduleLoadInFlight = (async () => {
+    try {
+      // 1. Fetch India_GTFS catalog feeds.json (allowlisted HTTPS only)
+      for (const catalogUrl of INDIA_GTFS_CATALOG_URLS) {
+        if (!isAllowedGtfsUrl(catalogUrl)) continue;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const res = await fetch(catalogUrl, {
+            headers: { 'User-Agent': 'BusRadarIndia/1.0' },
+            signal: controller.signal,
+          });
+          if (!res.ok) continue;
+          if (res.url && !isAllowedGtfsUrl(res.url)) continue;
+          const parsed = (await res.json()) as IndiaGtfsCatalog;
+          if (Array.isArray(parsed?.feeds) && parsed.feeds.length > 0) {
+            gtfsCatalog = parsed;
+            lastCatalogRefreshAt = Date.now();
+            break;
+          }
+        } catch {
+          // Try next mirror URL
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      // 2. Resolve configured Tier 2 static GTFS feeds (defaults: KSRTC, GSRTC + GTFS_EXTRA_FEEDS)
+      configuredScheduleFeeds = resolveConfiguredScheduleFeeds(gtfsCatalog);
+      const nextStatuses: FeedStatusItem[] = [];
+
+      for (const cfg of configuredScheduleFeeds) {
+        try {
+          const ds = await loadAndCacheGtfsFeed(cfg, gtfsCatalog);
+          if (ds && ds.trips.length > 0) {
+            gtfsDatasets.set(cfg.id, ds);
+            const activeNow = computeActiveGtfsVehicles(ds, Date.now());
+            nextStatuses.push({
+              id: `gtfs-${cfg.id}`,
+              label: `${cfg.operatorName} (GTFS Timetable)`,
+              region: cfg.region,
+              tier: 'schedule_estimated',
+              configured: true,
+              connected: true,
+              vehicleCount: activeNow.length,
+              movingCount: activeNow.filter((v) => v.speedKmh > 0).length,
+              lastUpdatedAt: Date.now(),
+            });
+          } else {
+            nextStatuses.push({
+              id: `gtfs-${cfg.id}`,
+              label: `${cfg.operatorName} (GTFS Timetable)`,
+              region: cfg.region,
+              tier: 'schedule_estimated',
+              configured: true,
+              connected: false,
+              vehicleCount: 0,
+              lastUpdatedAt: null,
+              error: 'Timetable zip unavailable',
+            });
+          }
+        } catch (err) {
+          nextStatuses.push({
+            id: `gtfs-${cfg.id}`,
+            label: `${cfg.operatorName} (GTFS Timetable)`,
+            region: cfg.region,
+            tier: 'schedule_estimated',
+            configured: true,
+            connected: false,
+            vehicleCount: 0,
+            lastUpdatedAt: null,
+            error: err instanceof Error ? err.message : 'GTFS parse failed',
+          });
+        }
+      }
+      scheduleFeedStatuses = nextStatuses;
+    } finally {
+      scheduleLoadInFlight = null;
+    }
+  })();
+  return scheduleLoadInFlight;
+}
+
+function computeAllActiveScheduleVehicles(
+  nowMs: number,
+  bbox?: { minLat: number; maxLat: number; minLng: number; maxLng: number }
+): LiveVehicle[] {
+  const all: LiveVehicle[] = [];
+  for (const ds of gtfsDatasets.values()) {
+    const computed = computeActiveGtfsVehicles(ds, nowMs, bbox);
+    for (let i = 0; i < computed.length; i++) {
+      all.push(computed[i]);
+    }
+  }
+  return all;
+}
+
+function getCombinedCountsAndStatuses(nowMs: number) {
+  let scheduleTotal = 0;
+  let scheduleMoving = 0;
+  let scheduleIntercity = 0;
+  let scheduleCity = 0;
+  const combinedCityCounts: Record<string, number> = { ...cachedCityCounts };
+  const freshScheduleStatuses: FeedStatusItem[] = [];
+  for (const cfg of configuredScheduleFeeds) {
+    const ds = gtfsDatasets.get(cfg.id);
+    if (!ds) {
+      const fallback = scheduleFeedStatuses.find((s) => s.id === `gtfs-${cfg.id}`);
+      if (fallback) freshScheduleStatuses.push(fallback);
+      continue;
+    }
+    const active = computeActiveGtfsVehicles(ds, nowMs);
+    const moving = active.filter((v) => v.speedKmh > 0).length;
+    scheduleTotal += active.length;
+    scheduleMoving += moving;
+    if (ds.serviceKind === 'city') {
+      scheduleCity += active.length;
+      if (ds.cityId) {
+        combinedCityCounts[ds.cityId] = (combinedCityCounts[ds.cityId] ?? 0) + active.length;
+      }
+    } else {
+      scheduleIntercity += active.length;
+    }
+    freshScheduleStatuses.push({
+      id: `gtfs-${cfg.id}`,
+      label: `${cfg.operatorName} (GTFS)`,
+      region: cfg.region,
+      tier: 'schedule_estimated',
+      configured: true,
+      connected: true,
+      vehicleCount: active.length,
+      movingCount: moving,
+      lastUpdatedAt: nowMs,
+    });
+  }
+
+  return {
+    totalLiveGpsVehicles: totalIndexedVehicles,
+    totalScheduleEstimatedVehicles: scheduleTotal,
+    totalIndexedVehicles: totalIndexedVehicles + scheduleTotal,
+    totalMovingVehicles: totalMovingVehicles + scheduleMoving,
+    liveServiceKindCounts: {
+      intercity: cachedServiceKindCounts.intercity + scheduleIntercity,
+      city: cachedServiceKindCounts.city + scheduleCity,
+    },
+    liveCityCounts: combinedCityCounts,
+    feeds: [...cachedFeedStatuses, ...freshScheduleStatuses],
+    catalogCount: gtfsCatalog?.feeds.length ?? 0,
+    scheduleFeedCount: gtfsDatasets.size,
+  };
+}
 
 function pickSample(vehicles: LiveVehicle[], limit: number): LiveVehicle[] {
   const valid = vehicles.filter(
@@ -1073,6 +1256,7 @@ async function fetchOneGtfsFeed(
         headingDeg,
         timestamp: Number.isFinite(entityTsMs) && entityTsMs > 1e12 ? entityTsMs : now,
         sourceFeed: feedId,
+        tier: 'live_gps',
       };
       vehicles.push(enrichLiveVehicleFromCache(vehicle));
     }
@@ -1084,6 +1268,7 @@ async function fetchOneGtfsFeed(
         id: feedId,
         label: config.operatorName,
         region: config.region,
+        tier: 'live_gps',
         configured: true,
         connected: true,
         vehicleCount: vehicles.length,
@@ -1204,6 +1389,7 @@ async function refreshAllLiveFeeds(): Promise<void> {
         id: 'crowdsourced',
         label: 'Rider GPS Check-Ins',
         region: 'All India',
+        tier: 'rider_confirmed',
         configured: true,
         connected: true,
         vehicleCount: checkIns.size,
@@ -1291,21 +1477,30 @@ async function startServer() {
     next();
   });
 
-  // Warm up all 11 live GTFS-RT feeds immediately without blocking boot
+  // Warm up Tier 1 Live GTFS-RT feeds + Tier 2 India_GTFS timetable feeds without blocking boot
   void refreshAllLiveFeeds();
+  void refreshIndiaGtfsCatalogAndSchedules();
   setInterval(() => {
     triggerRefreshIfStale();
+    if (Date.now() - lastCatalogRefreshAt >= CATALOG_REFRESH_MS && !scheduleLoadInFlight) {
+      void refreshIndiaGtfsCatalogAndSchedules();
+    }
   }, FEED_CACHE_MS).unref();
 
   app.get('/api/health', (_req, res) => {
     triggerRefreshIfStale();
+    const summary = getCombinedCountsAndStatuses(Date.now());
     res.json({
       ok: true,
       uptimeSec: Math.round(process.uptime()),
-      connectedFeeds: cachedFeedStatuses.filter((f) => f.connected).length,
+      connectedFeeds: summary.feeds.filter((f) => f.connected).length,
       liveFeedCount: PUBLIC_GTFS_FEEDS.length,
-      totalIndexedVehicles,
-      totalMovingVehicles,
+      scheduleFeedCount: summary.scheduleFeedCount,
+      catalogCount: summary.catalogCount,
+      totalIndexedVehicles: summary.totalIndexedVehicles,
+      totalLiveGpsVehicles: summary.totalLiveGpsVehicles,
+      totalScheduleEstimatedVehicles: summary.totalScheduleEstimatedVehicles,
+      totalMovingVehicles: summary.totalMovingVehicles,
       nationalSampleCount: cachedNationalSample.length,
       riderCheckInCount: checkIns.size,
       lastFeedRefreshAt: lastFeedRefreshAt || null,
@@ -1314,14 +1509,12 @@ async function startServer() {
 
   app.get('/api/live/feeds', (_req, res) => {
     triggerRefreshIfStale();
+    const summary = getCombinedCountsAndStatuses(Date.now());
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       serverTime: Date.now(),
-      totalIndexedVehicles,
-      totalMovingVehicles,
+      ...summary,
       liveCityCounts: cachedCityCounts,
-      liveServiceKindCounts: cachedServiceKindCounts,
-      feeds: cachedFeedStatuses,
     });
   });
 
@@ -1333,13 +1526,14 @@ async function startServer() {
     }
     const od = parseServerOriginDest(rawQ);
     const matches: LiveVehicle[] = [];
-    for (let i = 0; i < cachedAllVehicles.length; i++) {
-      const raw = cachedAllVehicles[i];
-      if (!sponsorships.has(raw.id) && isRouteNegativeCached(raw.sourceFeed, raw.rawRouteId)) continue;
-      const v = enrichLiveVehicleFromCache(raw);
+    const seenIds = new Set<string>();
+
+    const testAndPush = (v: LiveVehicle): boolean => {
+      if (seenIds.has(v.id)) return false;
       if (od) {
         const label = [
           v.originName && v.destinationName ? `${v.originName} -> ${v.destinationName}` : '',
+          v.prevStopName && v.nextStopName ? `${v.prevStopName} -> ${v.nextStopName}` : '',
           v.corridorLabel,
         ]
           .join(' ')
@@ -1347,10 +1541,10 @@ async function startServer() {
         const oIdx = label.indexOf(od.origin);
         const dIdx = label.indexOf(od.destination);
         if (oIdx !== -1 && dIdx !== -1 && oIdx < dIdx) {
+          seenIds.add(v.id);
           matches.push(v);
-          if (matches.length >= 20) break;
         }
-        continue;
+        return matches.length >= 24;
       }
       if (
         v.serviceNumber.toLowerCase().includes(lowerQ) ||
@@ -1358,24 +1552,63 @@ async function startServer() {
         (v.vehicleLabel && v.vehicleLabel.toLowerCase().includes(lowerQ)) ||
         (v.originName && v.originName.toLowerCase().includes(lowerQ)) ||
         (v.destinationName && v.destinationName.toLowerCase().includes(lowerQ)) ||
+        (v.prevStopName && v.prevStopName.toLowerCase().includes(lowerQ)) ||
+        (v.nextStopName && v.nextStopName.toLowerCase().includes(lowerQ)) ||
         (v.depot && v.depot.toLowerCase().includes(lowerQ)) ||
         v.operatorName.toLowerCase().includes(lowerQ) ||
         v.operatorCode.toLowerCase().includes(lowerQ) ||
         v.corridorLabel.toLowerCase().includes(lowerQ) ||
         (v.cityName && v.cityName.toLowerCase().includes(lowerQ))
       ) {
+        seenIds.add(v.id);
         matches.push(v);
-        if (matches.length >= 20) break;
+      }
+      return matches.length >= 24;
+    };
+
+    // Search Tier 1 Live GPS vehicles first
+    for (let i = 0; i < cachedAllVehicles.length; i++) {
+      const raw = cachedAllVehicles[i];
+      if (!sponsorships.has(raw.id) && isRouteNegativeCached(raw.sourceFeed, raw.rawRouteId)) continue;
+      if (testAndPush(enrichLiveVehicleFromCache(raw))) break;
+    }
+
+    // Then search Tier 2 active GTFS Schedule-Estimated trips
+    if (matches.length < 24) {
+      const schedNow = computeAllActiveScheduleVehicles(Date.now());
+      for (let i = 0; i < schedNow.length; i++) {
+        if (testAndPush(schedNow[i])) break;
       }
     }
+
     res.setHeader('Cache-Control', 'no-store');
     return res.json({ matches });
   });
 
-  // Real route start/end + stop-by-stop list from reclaim.city transit API (6h server cache)
+  // Real route start/end + stop-by-stop list + thinned shape from GTFS or reclaim.city transit API
   app.get('/api/live/route-info', async (req, res) => {
     const feedId = typeof req.query.feed === 'string' ? req.query.feed.trim().toLowerCase() : '';
     const rawRouteId = typeof req.query.route === 'string' ? req.query.route.trim() : '';
+    const tripId = typeof req.query.trip === 'string' ? req.query.trip.trim() : '';
+
+    // Tier 2 local GTFS dataset lookup (returns real stops + road shapePoints)
+    const gtfsDs = gtfsDatasets.get(feedId);
+    if (gtfsDs) {
+      const info = getGtfsTripRouteInfo(gtfsDs, tripId || rawRouteId);
+      if (info) {
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        return res.json(info);
+      }
+      return res.json({
+        available: false,
+        route: rawRouteId || tripId,
+        originName: '',
+        destinationName: '',
+        stopsCount: 0,
+        stops: [],
+      });
+    }
+
     if (!feedId || !FEED_TO_RECLAIM_SYSTEM[feedId] || !rawRouteId || rawRouteId.length > 120) {
       return res.json({
         available: false,
@@ -1873,16 +2106,303 @@ async function startServer() {
     return res.json(payload);
   });
 
+  function queryCombinedViewportBuses(opts: {
+    minLat: number;
+    maxLat: number;
+    minLng: number;
+    maxLng: number;
+    type: 'all' | 'city' | 'intercity';
+    source: string;
+    limit: number;
+    nowMs: number;
+  }): LiveVehicle[] {
+    const { minLat, maxLat, minLng, maxLng, type, source, limit, nowMs } = opts;
+    const matchesFilters = (v: LiveVehicle): boolean => {
+      if (type !== 'all' && v.serviceKind !== type) return false;
+      if (source === 'sponsored') return sponsorships.has(v.id);
+      if (source === 'operator_gps' || source === 'live_gps') return v.tier === 'live_gps';
+      if (source === 'schedule_estimated') return v.tier === 'schedule_estimated';
+      if (source === 'rider_confirmed') return (checkIns.get(v.id)?.count ?? 0) > 0;
+      return true;
+    };
+
+    const bbox = { minLat, maxLat, minLng, maxLng };
+    const isNationalView = maxLat - minLat > 14 || maxLng - minLng > 14;
+
+    const sponsoredPool: LiveVehicle[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (target: LiveVehicle[], v: LiveVehicle) => {
+      if (seen.has(v.id)) return;
+      seen.add(v.id);
+      target.push(v);
+    };
+
+    // Tier 1 Live GPS inside viewport (or national sample when zoomed all the way out)
+    const liveCandidates = isNationalView
+      ? [...cachedNationalSample, ...queryVehiclesInBbox(minLat, minLng, maxLat, maxLng, Math.min(limit, 180))]
+      : queryVehiclesInBbox(minLat, minLng, maxLat, maxLng, limit);
+    const livePool: LiveVehicle[] = [];
+    for (const v of liveCandidates) {
+      if (!matchesFilters(v)) continue;
+      if (sponsorships.has(v.id)) pushUnique(sponsoredPool, v);
+      else pushUnique(livePool, v);
+    }
+
+    // Tier 2 real GTFS Schedule-Estimated buses inside viewport (computed fresh for current IST time)
+    const schedCandidates = computeAllActiveScheduleVehicles(nowMs, bbox);
+    const schedPool: LiveVehicle[] = [];
+    for (const v of schedCandidates) {
+      if (!matchesFilters(v)) continue;
+      if (sponsorships.has(v.id)) pushUnique(sponsoredPool, v);
+      else pushUnique(schedPool, v);
+    }
+
+    // Ensure actively sponsored buses are always surfaced when matching type/source filter
+    if (sponsorships.size > 0) {
+      for (const v of cachedAllVehicles) {
+        if (sponsorships.has(v.id) && matchesFilters(v)) pushUnique(sponsoredPool, v);
+      }
+      if (schedCandidates.length === 0 || isNationalView) {
+        for (const v of computeAllActiveScheduleVehicles(nowMs)) {
+          if (sponsorships.has(v.id) && matchesFilters(v)) pushUnique(sponsoredPool, v);
+        }
+      }
+    }
+
+    const hashId = (id: string): number => {
+      let h = 2166136261;
+      for (let i = 0; i < id.length; i++) {
+        h ^= id.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return h >>> 0;
+    };
+
+    const subsampleStable = (arr: LiveVehicle[], cap: number): LiveVehicle[] => {
+      if (arr.length <= cap || cap <= 0) return cap <= 0 ? [] : arr;
+
+      // Group by feed first so smaller regional states (J&K, Rajasthan, Bihar, WB, Assam, etc.)
+      // always appear cleanly alongside giant feeds like KSRTC/GSRTC/MSRTC/APSRTC
+      const byFeed = new Map<string, LiveVehicle[]>();
+      for (const v of arr) {
+        let list = byFeed.get(v.sourceFeed);
+        if (!list) {
+          list = [];
+          byFeed.set(v.sourceFeed, list);
+        }
+        list.push(v);
+      }
+      for (const list of byFeed.values()) {
+        list.sort((a, b) => hashId(a.id) - hashId(b.id));
+      }
+
+      const out: LiveVehicle[] = [];
+      const seenOut = new Set<string>();
+      const latSpan = Math.max(0.05, maxLat - minLat);
+      const lngSpan = Math.max(0.05, maxLng - minLng);
+      const cols = 14;
+      const rows = 12;
+      const cellCounts = new Map<number, number>();
+
+      // Pass 1: true interleaved round-robin across feeds so smaller/newer states
+      // (HP, Goa, UP, MP, Bihar, Sikkim, Manipur, Mizoram, J&K) are never starved
+      const maxPerFeed = Math.min(18, Math.max(4, Math.ceil(cap / Math.max(1, byFeed.size))));
+      const feedEntries = Array.from(byFeed.values());
+      const feedCursors = new Array<number>(feedEntries.length).fill(0);
+      for (let round = 0; round < maxPerFeed && out.length < cap; round++) {
+        let pickedAny = false;
+        for (let fi = 0; fi < feedEntries.length && out.length < cap; fi++) {
+          const feedList = feedEntries[fi];
+          let cursor = feedCursors[fi];
+          while (cursor < feedList.length) {
+            const v = feedList[cursor++];
+            const r = Math.min(rows - 1, Math.max(0, Math.floor(((v.lat - minLat) / latSpan) * rows)));
+            const c = Math.min(cols - 1, Math.max(0, Math.floor(((v.lng - minLng) / lngSpan) * cols)));
+            const cell = r * cols + c;
+            const used = cellCounts.get(cell) ?? 0;
+            if (used >= 2 && feedList.length > 6 && cursor < feedList.length) continue;
+            cellCounts.set(cell, used + 1);
+            seenOut.add(v.id);
+            out.push(v);
+            pickedAny = true;
+            break;
+          }
+          feedCursors[fi] = cursor;
+        }
+        if (!pickedAny) break;
+      }
+
+      // Pass 2: fill remaining quota deterministically across spatial buckets
+      if (out.length < cap) {
+        const buckets = new Map<number, LiveVehicle[]>();
+        for (const v of arr) {
+          if (seenOut.has(v.id)) continue;
+          const r = Math.min(rows - 1, Math.max(0, Math.floor(((v.lat - minLat) / latSpan) * rows)));
+          const c = Math.min(cols - 1, Math.max(0, Math.floor(((v.lng - minLng) / lngSpan) * cols)));
+          const key = r * cols + c;
+          let list = buckets.get(key);
+          if (!list) {
+            list = [];
+            buckets.set(key, list);
+          }
+          list.push(v);
+        }
+        for (const list of buckets.values()) {
+          list.sort((a, b) => hashId(a.id) - hashId(b.id));
+        }
+        let round = 0;
+        while (out.length < cap) {
+          let addedAny = false;
+          for (const list of buckets.values()) {
+            if (round < list.length) {
+              out.push(list[round]);
+              addedAny = true;
+              if (out.length >= cap) break;
+            }
+          }
+          if (!addedAny) break;
+          round++;
+        }
+      }
+
+      return out;
+    };
+
+    const remaining = Math.max(0, limit - sponsoredPool.length);
+    let selectedLive: LiveVehicle[];
+    let selectedSched: LiveVehicle[];
+    if (source === 'schedule_estimated') {
+      selectedLive = [];
+      selectedSched = subsampleStable(schedPool, remaining);
+    } else if (source === 'operator_gps' || source === 'live_gps') {
+      selectedLive = subsampleStable(livePool, remaining);
+      selectedSched = [];
+    } else {
+      // Reserve generous pan-India representation so all 6 regions (Tier 1 GPS + Tier 2 GTFS) shine
+      const targetSched = Math.min(schedPool.length, Math.max(Math.floor(remaining * 0.58), Math.min(180, schedPool.length)));
+      const targetLive = Math.min(livePool.length, remaining - targetSched);
+      selectedLive = subsampleStable(livePool, targetLive);
+      selectedSched = subsampleStable(schedPool, remaining - selectedLive.length);
+    }
+
+    return [...sponsoredPool, ...selectedLive, ...selectedSched].map((v) =>
+      v.tier === 'live_gps' ? enrichLiveVehicleFromCache(v) : v
+    );
+  }
+
+  let cachedNetworkTracks: {
+    generatedAt: number;
+    feedCount: number;
+    tracks: Array<{ id: string; feedId: string; tier: 'schedule_estimated' | 'live_gps'; color: string; points: [number, number][] }>;
+  } = { generatedAt: 0, feedCount: -1, tracks: [] };
+
+  // Compact real GTFS highway backbone tracks across all 6 Indian regions
+  app.get('/api/live/tracks', (_req, res) => {
+    const nowMs = Date.now();
+    if (
+      cachedNetworkTracks.tracks.length > 0 &&
+      cachedNetworkTracks.feedCount === gtfsDatasets.size &&
+      nowMs - cachedNetworkTracks.generatedAt < 10 * 60 * 1000
+    ) {
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      return res.json({
+        generatedAt: cachedNetworkTracks.generatedAt,
+        tracks: cachedNetworkTracks.tracks,
+      });
+    }
+
+    const tracks: Array<{
+      id: string;
+      feedId: string;
+      tier: 'schedule_estimated' | 'live_gps';
+      color: string;
+      points: [number, number][];
+    }> = [];
+
+    for (const ds of gtfsDatasets.values()) {
+      if (ds.serviceKind === 'city') continue;
+      const isMajor = ds.feedId === 'ksrtc' || ds.feedId === 'gsrtc' || ds.feedId === 'msrtc' || ds.feedId === 'tnstc';
+      const extracted = getGtfsNetworkTracks(ds, isMajor ? 16 : 10, 26);
+      for (const t of extracted) {
+        tracks.push({
+          id: t.id,
+          feedId: t.feedId,
+          tier: 'schedule_estimated',
+          color: '#f59e0b',
+          points: t.points,
+        });
+      }
+    }
+
+    cachedNetworkTracks = {
+      generatedAt: nowMs,
+      feedCount: gtfsDatasets.size,
+      tracks,
+    };
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.json({ generatedAt: nowMs, tracks });
+  });
+
+  // Primary viewport-filtered two-tier API endpoint (prevents crashing browser memory)
+  app.get('/api/buses', (req, res) => {
+    triggerRefreshIfStale();
+    pruneExpiredCheckIns();
+    const nowMs = Date.now();
+
+    const rawMinLat = Number(req.query.minLat ?? 6);
+    const rawMaxLat = Number(req.query.maxLat ?? 38);
+    const rawMinLng = Number(req.query.minLng ?? 67);
+    const rawMaxLng = Number(req.query.maxLng ?? 98);
+    const minLat = Number.isFinite(rawMinLat) ? Math.max(-90, Math.min(90, rawMinLat)) : 6;
+    const maxLat = Number.isFinite(rawMaxLat) ? Math.max(-90, Math.min(90, rawMaxLat)) : 38;
+    const minLng = Number.isFinite(rawMinLng) ? Math.max(-180, Math.min(180, rawMinLng)) : 67;
+    const maxLng = Number.isFinite(rawMaxLng) ? Math.max(-180, Math.min(180, rawMaxLng)) : 98;
+    const safeMinLat = Math.min(minLat, maxLat);
+    const safeMaxLat = Math.max(minLat, maxLat);
+    const safeMinLng = Math.min(minLng, maxLng);
+    const safeMaxLng = Math.max(minLng, maxLng);
+
+    const rawType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
+    const type: 'all' | 'city' | 'intercity' =
+      rawType === 'city' || rawType === 'intercity' ? rawType : 'all';
+    const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : 'all';
+    const rawLimit = Number(req.query.limit ?? 280);
+    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(500, Math.round(rawLimit))) : 280;
+
+    const buses = queryCombinedViewportBuses({
+      minLat: safeMinLat,
+      maxLat: safeMaxLat,
+      minLng: safeMinLng,
+      maxLng: safeMaxLng,
+      type,
+      source,
+      limit,
+      nowMs,
+    });
+    const summary = getCombinedCountsAndStatuses(nowMs);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      serverTime: nowMs,
+      ...summary,
+      buses,
+      liveVehicles: buses,
+      checkIns: Object.fromEntries(checkIns.entries()),
+      sponsorships: Object.fromEntries(sponsorships.entries()),
+    });
+  });
+
+  // Backwards-compatible alias powered by the exact same two-tier engine
   app.get('/api/live/buses', (req, res) => {
     triggerRefreshIfStale();
     pruneExpiredCheckIns();
+    const nowMs = Date.now();
 
-    let liveVehicles = cachedNationalSample;
     const south = Number(req.query.south);
     const west = Number(req.query.west);
     const north = Number(req.query.north);
     const east = Number(req.query.east);
-    if (
+    const hasValidBbox =
       req.query.south !== undefined &&
       Number.isFinite(south) &&
       Number.isFinite(west) &&
@@ -1893,37 +2413,26 @@ async function startServer() {
       south >= -90 &&
       north <= 90 &&
       west >= -180 &&
-      east <= 180
-    ) {
-      const inView = queryVehiclesInBbox(south, west, north, east, 220);
-      // Combine viewport live buses with national sample (deduped) so All-India remains populated on zoom out
-      const merged = new Map<string, LiveVehicle>();
-      for (const v of cachedNationalSample) merged.set(v.id, v);
-      for (const v of inView) merged.set(v.id, v);
-      liveVehicles = Array.from(merged.values());
-    }
-    if (sponsorships.size > 0) {
-      const seen = new Set(liveVehicles.map((v) => v.id));
-      for (let i = 0; i < cachedAllVehicles.length; i++) {
-        const v = cachedAllVehicles[i];
-        if (sponsorships.has(v.id) && !seen.has(v.id)) {
-          liveVehicles = [...liveVehicles, v];
-          seen.add(v.id);
-        }
-      }
-    }
+      east <= 180;
 
-    const enrichedVehicles = liveVehicles.map(enrichLiveVehicleFromCache);
+    const liveVehicles = queryCombinedViewportBuses({
+      minLat: hasValidBbox ? south : 6,
+      maxLat: hasValidBbox ? north : 38,
+      minLng: hasValidBbox ? west : 67,
+      maxLng: hasValidBbox ? east : 98,
+      type: 'all',
+      source: 'all',
+      limit: 320,
+      nowMs,
+    });
+    const summary = getCombinedCountsAndStatuses(nowMs);
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      serverTime: Date.now(),
-      totalIndexedVehicles,
-      totalMovingVehicles,
+      serverTime: nowMs,
+      ...summary,
       liveCityCounts: cachedCityCounts,
-      liveServiceKindCounts: cachedServiceKindCounts,
-      feeds: cachedFeedStatuses,
-      liveVehicles: enrichedVehicles,
+      liveVehicles,
       checkIns: Object.fromEntries(checkIns.entries()),
       sponsorships: Object.fromEntries(sponsorships.entries()),
     });
@@ -2078,6 +2587,14 @@ async function startServer() {
   function resolveBaseBidForBusId(busId: string): number {
     if (busId.startsWith('city-')) return CITY_BASE_BID_INR;
     if (busId.startsWith('bus-')) return BASE_BID_INR;
+    if (busId.startsWith('gtfs-')) {
+      for (const [feedId, ds] of gtfsDatasets.entries()) {
+        if (busId.startsWith(`gtfs-${feedId}-`)) {
+          return ds.serviceKind === 'city' ? CITY_BASE_BID_INR : BASE_BID_INR;
+        }
+      }
+      return BASE_BID_INR;
+    }
     if (busId.startsWith('live-')) {
       const liveMatch = cachedAllVehicles.find((v) => v.id === busId);
       if (liveMatch) {

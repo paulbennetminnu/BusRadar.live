@@ -53,7 +53,7 @@ export function OutbidMarketPanel({
   }, [buses]);
 
   const openBuses = useMemo(() => {
-    // Prioritize live Operator GPS moving buses first so buyers claim real moving vehicles
+    // Prioritize Tier 1 Live GPS moving buses first so buyers claim real moving vehicles
     const unclaimed = buses.filter((b) => !b.sponsor);
     const liveMoving = unclaimed.filter((b) => b.dataSource === 'operator_gps' && b.speedKmh > 0);
     const pool = liveMoving.length >= 12 ? liveMoving : unclaimed;

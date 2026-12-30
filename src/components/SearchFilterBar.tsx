@@ -47,7 +47,7 @@ const MODE_OPTIONS: { id: ModeFilter; label: string }[] = [
 
 const FILTER_OPTIONS: { id: FilterSource; label: string; dotColor?: string }[] = [
   { id: 'all', label: 'All' },
-  { id: 'operator_gps', label: 'Operator GPS', dotColor: '#10b981' },
+  { id: 'operator_gps', label: 'Live GPS', dotColor: '#10b981' },
   { id: 'rider_confirmed', label: 'Rider-Confirmed', dotColor: '#3b82f6' },
   { id: 'schedule_estimated', label: 'Schedule-Estimated', dotColor: '#f59e0b' },
   { id: 'sponsored', label: 'Sponsored', dotColor: '#f43f5e' },
@@ -158,7 +158,9 @@ export function SearchFilterBar({
           ? stableCounts.intercity
           : filterSource === 'operator_gps' && modeFilter === 'all' && stableCounts
             ? stableCounts.operatorGps
-            : visibleCount;
+            : filterSource === 'schedule_estimated' && modeFilter === 'all' && stableCounts
+              ? stableCounts.scheduleEstimated
+              : visibleCount;
 
   const searchResults = useMemo(() => {
     if (!searchQuery.trim()) return [];
@@ -212,7 +214,7 @@ export function SearchFilterBar({
               onChange={(e) => onSearchChange(e.target.value)}
               onFocus={() => setFocused(true)}
               onBlur={() => setTimeout(() => setFocused(false), 180)}
-              placeholder="Search bus, BMTC 500D, or corridor"
+              placeholder="Search KSRTC, GSRTC, BMTC, or AP40Z"
               className="w-full bg-transparent text-sm text-slate-100 placeholder:text-slate-400 focus:outline-none min-w-0"
               autoComplete="off"
             />
@@ -275,7 +277,10 @@ export function SearchFilterBar({
                       aria-selected={false}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
-                        if (bus.id.startsWith('live-') && onSelectLiveVehicle) {
+                        if (
+                          (bus.id.startsWith('live-') || bus.id.startsWith('gtfs-')) &&
+                          onSelectLiveVehicle
+                        ) {
                           onSelectLiveVehicle(bus);
                         } else {
                           onSelectBus(bus.id);

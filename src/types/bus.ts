@@ -26,7 +26,12 @@ export type CityNetworkId =
   | 'nagpur'
   | 'kolkata'
   | 'bhubaneswar'
-  | 'guwahati';
+  | 'guwahati'
+  | 'bhopal'
+  | 'patna'
+  | 'srinagar'
+  | 'varanasi'
+  | 'goa';
 
 export type OperatorCode =
   | 'APSRTC'
@@ -62,6 +67,13 @@ export type OperatorCode =
   | 'CRUT'
   | 'HR'
   | 'GMCBL'
+  | 'UTC'
+  | 'APSTS'
+  | 'KTCL'
+  | 'SNT'
+  | 'MST'
+  | 'BCLL'
+  | 'VCTSL'
   | 'PRIVATE';
 
 export interface LatLng {
@@ -131,6 +143,16 @@ export interface ComputedCityRoute extends Omit<CityRouteTemplate, 'stops'> {
   stops: CorridorStop[];
   cumulativeKm: number[];
   totalKm: number;
+}
+
+export interface CityHubAnchor {
+  id: CityNetworkId;
+  name: string;
+  operatorCode: OperatorCode;
+  operatorName: string;
+  color: string;
+  center: [number, number];
+  focusZoom: number;
 }
 
 export interface CityClusterSummary {
@@ -251,12 +273,18 @@ export interface BusState {
   delayMin: number;
   /** Timestamp (ms) of last live livery change for animation trigger */
   liveryUpdatedAt?: number;
-  /** Real GTFS-RT metadata when backed by a live operator feed */
+  /** Real GTFS / GTFS-RT metadata when backed by a live or timetable operator feed */
   routeNumber?: string;
   rawRouteId?: string;
+  tripId?: string;
+  shapeId?: string;
   vehicleLabel?: string;
   originName?: string;
   destinationName?: string;
+  prevStopName?: string;
+  nextStopName?: string;
+  scheduleStatus?: 'en_route' | 'at_stop';
+  tier?: 'live_gps' | 'schedule_estimated';
   stopsCount?: number;
   depot?: string;
   lastUpdatedAt?: number;
@@ -281,6 +309,8 @@ export interface LiveRouteInfoResponse {
   firstTime?: string;
   lastTime?: string;
   stops: LiveRouteStop[];
+  /** Optional thinned road polyline from GTFS shapes.txt */
+  shapePoints?: [number, number][];
 }
 
 export interface TimelineStopStatus {
@@ -324,6 +354,7 @@ export interface LiveFeedStatusItem {
   id: string;
   label: string;
   region: string;
+  tier?: 'live_gps' | 'schedule_estimated' | 'rider_confirmed';
   configured: boolean;
   connected: boolean;
   vehicleCount: number;
@@ -338,9 +369,15 @@ export interface LiveVehicleRecord {
   serviceNumber: string;
   routeNumber?: string;
   rawRouteId?: string;
+  tripId?: string;
+  shapeId?: string;
   vehicleLabel?: string;
   originName?: string;
   destinationName?: string;
+  prevStopName?: string;
+  nextStopName?: string;
+  scheduleStatus?: 'en_route' | 'at_stop';
+  tier?: 'live_gps' | 'schedule_estimated';
   stopsCount?: number;
   depot?: string;
   operatorCode: OperatorCode;
@@ -363,7 +400,11 @@ export interface LiveVehicleRecord {
 export interface LiveFeedsResponse {
   serverTime: number;
   totalIndexedVehicles?: number;
+  totalLiveGpsVehicles?: number;
+  totalScheduleEstimatedVehicles?: number;
   totalMovingVehicles?: number;
+  catalogCount?: number;
+  scheduleFeedCount?: number;
   liveCityCounts?: Record<string, number>;
   liveServiceKindCounts?: { intercity: number; city: number };
   feeds: LiveFeedStatusItem[];
@@ -381,3 +422,22 @@ export interface LiveFeedsResponse {
   >;
   sponsorships: Record<string, SponsorLivery>;
 }
+
+export interface BusesViewportResponse extends Omit<LiveFeedsResponse, 'liveVehicles'> {
+  buses: LiveVehicleRecord[];
+  liveVehicles?: LiveVehicleRecord[];
+}
+
+export interface NetworkTrackItem {
+  id: string;
+  feedId: string;
+  tier: 'schedule_estimated' | 'live_gps';
+  color: string;
+  points: [number, number][];
+}
+
+export interface NetworkTracksResponse {
+  generatedAt: number;
+  tracks: NetworkTrackItem[];
+}
+

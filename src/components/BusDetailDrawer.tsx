@@ -171,16 +171,19 @@ export function BusDetailDrawer({
   const [liveRoute, setLiveRoute] = useState<LiveRouteInfoResponse | null>(null);
   const [loadingLiveRoute, setLoadingLiveRoute] = useState(false);
 
-  // Fetch real start/end points & stop-by-stop sequence for live GTFS-RT buses
+  // Fetch real start/end points & stop-by-stop sequence for both Tier 1 Live GPS and Tier 2 GTFS buses
   useEffect(() => {
     const isLiveBus = bus.id.startsWith('live-');
-    const routeKey = bus.rawRouteId || bus.routeNumber;
-    if (!isLiveBus || !bus.sourceFeed || !routeKey) {
+    const isGtfsBus = bus.id.startsWith('gtfs-');
+    const routeKey = bus.rawRouteId || bus.routeNumber || (isGtfsBus ? bus.id : '');
+    if ((!isLiveBus && !isGtfsBus) || !bus.sourceFeed || !routeKey) {
       setLiveRoute(null);
       setLoadingLiveRoute(false);
       return;
     }
-    const cacheKey = `${bus.sourceFeed}:${routeKey.toLowerCase()}`;
+    const cacheKey = isGtfsBus
+      ? `${bus.sourceFeed}:trip:${bus.id}`
+      : `${bus.sourceFeed}:${routeKey.toLowerCase()}`;
     const cached = liveRouteClientCache.get(cacheKey);
     if (cached) {
       setLiveRoute(cached);
@@ -196,6 +199,9 @@ export function BusDetailDrawer({
       lat: String(bus.position.lat),
       lng: String(bus.position.lng),
     });
+    if (isGtfsBus) {
+      params.set('trip', bus.id);
+    }
     fetch(`/api/live/route-info?${params.toString()}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: LiveRouteInfoResponse | null) => {
@@ -493,9 +499,25 @@ export function BusDetailDrawer({
               ? `${bus.delayMin}m behind`
               : bus.delayMin < -2
                 ? `${Math.abs(bus.delayMin)}m early`
-                : 'On time'}
+                : bus.scheduleStatus === 'at_stop'
+                  ? 'At scheduled stop'
+                  : 'On time'}
           </span>
         </div>
+
+        {bus.prevStopName && bus.nextStopName && (
+          <div className="mt-2 rounded-lg bg-amber-500/10 border border-amber-400/25 px-2.5 py-1.5 text-[11px] text-amber-200 flex items-center justify-between gap-2">
+            <span className="truncate">
+              {bus.scheduleStatus === 'at_stop' ? 'At stop: ' : 'Between '}
+              <strong className="text-amber-100">{bus.prevStopName}</strong>
+              {bus.scheduleStatus === 'at_stop' ? '' : ' → '}
+              {bus.scheduleStatus === 'at_stop' ? null : (
+                <strong className="text-amber-100">{bus.nextStopName}</strong>
+              )}
+            </span>
+            <span className="text-[10px] text-amber-300/80 shrink-0">IST</span>
+          </div>
+        )}
 
         {bus.sponsor && (
           <div className="mt-2.5 pt-2.5 border-t border-slate-800/70 space-y-1">

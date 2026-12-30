@@ -12,11 +12,12 @@ import type {
   AdBidEvent,
   AdMarketResponse,
   BusState,
+  BusesViewportResponse,
   CityClusterSummary,
   FilterSource,
   LatLng,
   LiveFeedStatusItem,
-  LiveFeedsResponse,
+  LiveRouteInfoResponse,
   ModeFilter,
   NearbyCityOption,
   SponsorLivery,
@@ -26,39 +27,60 @@ import {
   DEFAULT_SIM_TIME_SCALE,
   applyRiderCheckIn,
   applySponsorLivery,
-  createCombinedFleet,
   filterBuses,
   findNearbyBuses,
   getSponsorBaseBid,
   mergeLiveFeedData,
 } from './utils/simulation';
 
-const INDIA_CENTER: [number, number] = [22.3, 80.2];
-const getIndiaZoom = () => (typeof window !== 'undefined' && window.innerWidth < 640 ? 3.75 : 4.75);
-const LIVE_POLL_INTERVAL_MS = 15_000;
+const INDIA_CENTER: [number, number] = [22.2, 79.8];
+const getIndiaZoom = () => (typeof window !== 'undefined' && window.innerWidth < 640 ? 4 : 5);
+const LIVE_POLL_INTERVAL_MS = 12_000;
 
 export default function App() {
-  const busesRef = useRef<BusState[]>(createCombinedFleet());
-  const [busesSnapshot, setBusesSnapshot] = useState<BusState[]>(() => [...busesRef.current]);
+  // Start empty — zero dummy buses. Real Tier 1 Live GPS + Tier 2 GTFS Schedule load via /api/buses.
+  const busesRef = useRef<BusState[]>([]);
+  const [busesSnapshot, setBusesSnapshot] = useState<BusState[]>([]);
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
+  const [selectedRouteShape, setSelectedRouteShape] = useState<[number, number][] | null>(null);
   const [bus3DId, setBus3DId] = useState<string | null>(null);
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [filterSource, setFilterSource] = useState<FilterSource>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [isPlaying, setIsPlaying] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(true);
 
   // Live backend feed status
   const [feedStatuses, setFeedStatuses] = useState<LiveFeedStatusItem[]>([]);
   const [totalIndexedVehicles, setTotalIndexedVehicles] = useState(0);
+  const [totalLiveGpsVehicles, setTotalLiveGpsVehicles] = useState(0);
+  const [totalScheduleEstimatedVehicles, setTotalScheduleEstimatedVehicles] = useState(0);
   const [totalMovingVehicles, setTotalMovingVehicles] = useState(0);
+  const [catalogCount, setCatalogCount] = useState(0);
+  const [scheduleFeedCount, setScheduleFeedCount] = useState(0);
   const [liveCityCounts, setLiveCityCounts] = useState<Record<string, number>>({});
   const [liveServiceKindCounts, setLiveServiceKindCounts] = useState<{
     intercity: number;
     city: number;
   } | null>(null);
   const [feedPanelOpen, setFeedPanelOpen] = useState(false);
-  const viewportRef = useRef<{ south: number; west: number; north: number; east: number; zoom: number } | null>(null);
+
+  const viewportRef = useRef<{ south: number; west: number; north: number; east: number; zoom: number }>({
+    south: 6,
+    west: 67,
+    north: 38,
+    east: 98,
+    zoom: getIndiaZoom(),
+  });
+  const modeFilterRef = useRef<ModeFilter>(modeFilter);
+  const filterSourceRef = useRef<FilterSource>(filterSource);
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  const selectedBusRef = useRef<BusState | null>(null);
   const viewportTimerRef = useRef<number | null>(null);
+
+  modeFilterRef.current = modeFilter;
+  filterSourceRef.current = filterSource;
+  isPlayingRef.current = isPlaying;
 
   // Outbid.lol Ad Market state
   const [marketOpen, setMarketOpen] = useState(false);
@@ -69,9 +91,9 @@ export default function App() {
 
   // Nearby radar state
   const [nearbyOpen, setNearbyOpen] = useState(false);
-  const [selectedCityId, setSelectedCityId] = useState<string | null>('eluru');
+  const [selectedCityId, setSelectedCityId] = useState<string | null>('bengaluru');
   const [nearbyLocation, setNearbyLocation] = useState<LatLng | null>(null);
-  const [nearbyLabel, setNearbyLabel] = useState<string>('Eluru');
+  const [nearbyLabel, setNearbyLabel] = useState<string>('Bengaluru');
   const [nearbyRadiusKm, setNearbyRadiusKm] = useState<number>(200);
   const [geoLoading, setGeoLoading] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
@@ -111,23 +133,42 @@ export default function App() {
     }
   }, []);
 
-  // Poll real live backend (/api/live/buses) for 11 GTFS-RT feeds, shared check-ins & sponsorships
+  // Poll viewport-filtered two-tier endpoint (/api/buses) for real Live GPS + IST GTFS Schedule-Estimated buses
   const syncLiveFeeds = useCallback(async () => {
     try {
       const vp = viewportRef.current;
-      const qs =
-        vp && vp.zoom >= 7.5
-          ? `?south=${vp.south.toFixed(4)}&west=${vp.west.toFixed(4)}&north=${vp.north.toFixed(4)}&east=${vp.east.toFixed(4)}`
-          : '';
-      const res = await fetch(`/api/live/buses${qs}`, { cache: 'no-store' });
+      const params = new URLSearchParams({
+        minLat: vp.south.toFixed(4),
+        maxLat: vp.north.toFixed(4),
+        minLng: vp.west.toFixed(4),
+        maxLng: vp.east.toFixed(4),
+        type: modeFilterRef.current,
+        source: filterSourceRef.current,
+        limit: '440',
+      });
+      const res = await fetch(`/api/buses?${params.toString()}`, { cache: 'no-store' });
       if (!res.ok) return;
-      const payload = (await res.json()) as LiveFeedsResponse;
+      const payload = (await res.json()) as BusesViewportResponse;
+      const incoming = payload.buses ?? payload.liveVehicles ?? [];
+
       setFeedStatuses(payload.feeds);
       if (typeof payload.totalIndexedVehicles === 'number') {
         setTotalIndexedVehicles(payload.totalIndexedVehicles);
       }
+      if (typeof payload.totalLiveGpsVehicles === 'number') {
+        setTotalLiveGpsVehicles(payload.totalLiveGpsVehicles);
+      }
+      if (typeof payload.totalScheduleEstimatedVehicles === 'number') {
+        setTotalScheduleEstimatedVehicles(payload.totalScheduleEstimatedVehicles);
+      }
       if (typeof payload.totalMovingVehicles === 'number') {
         setTotalMovingVehicles(payload.totalMovingVehicles);
+      }
+      if (typeof payload.catalogCount === 'number') {
+        setCatalogCount(payload.catalogCount);
+      }
+      if (typeof payload.scheduleFeedCount === 'number') {
+        setScheduleFeedCount(payload.scheduleFeedCount);
       }
       if (payload.liveCityCounts) {
         setLiveCityCounts(payload.liveCityCounts);
@@ -135,11 +176,27 @@ export default function App() {
       if (payload.liveServiceKindCounts) {
         setLiveServiceKindCounts(payload.liveServiceKindCounts);
       }
-      const merged = mergeLiveFeedData(busesRef.current, payload);
+
+      const merged = mergeLiveFeedData(busesRef.current, {
+        ...payload,
+        liveVehicles: incoming,
+      });
+
+      // Keep the currently selected bus pinned in memory while its detail drawer is open
+      const activeSelected = selectedBusRef.current;
+      if (activeSelected && !merged.some((b) => b.id === activeSelected.id)) {
+        merged.push(activeSelected);
+      }
+
       busesRef.current = merged;
       setBusesSnapshot([...merged]);
+      if (incoming.length > 0 || (payload.totalIndexedVehicles ?? 0) > 0) {
+        setInitialLoading(false);
+      }
     } catch {
-      // Keep running smoothly on cached/timetable-projected view if server is offline
+      // Preserve last fetched state on transient errors
+    } finally {
+      setInitialLoading(false);
     }
     void syncAdMarket();
   }, [syncAdMarket]);
@@ -147,11 +204,10 @@ export default function App() {
   const handleViewportChange = useCallback(
     (bbox: { south: number; west: number; north: number; east: number; zoom: number }) => {
       viewportRef.current = bbox;
-      if (bbox.zoom < 7.5) return;
       if (viewportTimerRef.current) window.clearTimeout(viewportTimerRef.current);
       viewportTimerRef.current = window.setTimeout(() => {
         void syncLiveFeeds();
-      }, 450);
+      }, 300);
     },
     [syncLiveFeeds]
   );
@@ -165,29 +221,31 @@ export default function App() {
       }
       setSelectedBusId(bus.id);
       setNearbyOpen(false);
-      flyTo(bus.position.lat, bus.position.lng, bus.serviceKind === 'city' ? 12.75 : 10);
+      flyTo(bus.position.lat, bus.position.lng, bus.serviceKind === 'city' ? 12.75 : 9.5);
     },
     [flyTo]
   );
 
   useEffect(() => {
-    syncLiveFeeds();
-    const id = window.setInterval(syncLiveFeeds, LIVE_POLL_INTERVAL_MS);
+    void syncLiveFeeds();
+    const id = window.setInterval(() => {
+      if (isPlayingRef.current) {
+        void syncLiveFeeds();
+      }
+    }, LIVE_POLL_INTERVAL_MS);
     return () => {
       window.clearInterval(id);
       if (viewportTimerRef.current) window.clearTimeout(viewportTimerRef.current);
     };
   }, [syncLiveFeeds]);
 
-  // Gentle 1 Hz React snapshot sync for ETAs, distances, and open drawer/nearby panel
+  // Re-query server viewport whenever network type or source filter changes
   useEffect(() => {
-    const id = window.setInterval(() => {
-      if (isPlaying) {
-        setBusesSnapshot([...busesRef.current]);
-      }
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [isPlaying]);
+    const t = window.setTimeout(() => {
+      void syncLiveFeeds();
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [modeFilter, filterSource, syncLiveFeeds]);
 
   useEffect(() => {
     return () => {
@@ -204,6 +262,50 @@ export default function App() {
     () => (selectedBusId ? busesSnapshot.find((b) => b.id === selectedBusId) ?? null : null),
     [busesSnapshot, selectedBusId]
   );
+  selectedBusRef.current = selectedBus;
+
+  // Fetch real road shape / stop geometry for the selected bus to draw on the map
+  useEffect(() => {
+    if (!selectedBus || !selectedBus.sourceFeed) {
+      setSelectedRouteShape(null);
+      return;
+    }
+    const isGtfs = selectedBus.id.startsWith('gtfs-');
+    const isLive = selectedBus.id.startsWith('live-');
+    const routeKey = selectedBus.rawRouteId || selectedBus.routeNumber;
+    if (!isGtfs && (!isLive || !routeKey)) {
+      setSelectedRouteShape(null);
+      return;
+    }
+    let cancelled = false;
+    const params = new URLSearchParams({
+      feed: selectedBus.sourceFeed,
+      route: routeKey || selectedBus.id,
+      lat: String(selectedBus.position.lat),
+      lng: String(selectedBus.position.lng),
+    });
+    if (isGtfs) {
+      params.set('trip', selectedBus.id);
+    }
+    fetch(`/api/live/route-info?${params.toString()}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: LiveRouteInfoResponse | null) => {
+        if (cancelled) return;
+        if (data?.available && Array.isArray(data.shapePoints) && data.shapePoints.length >= 2) {
+          setSelectedRouteShape(data.shapePoints);
+        } else if (data?.available && Array.isArray(data.stops) && data.stops.length >= 2) {
+          setSelectedRouteShape(data.stops.map((s) => [s.lat, s.lon]));
+        } else {
+          setSelectedRouteShape(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedRouteShape(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBus?.id, selectedBus?.sourceFeed, selectedBus?.rawRouteId, selectedBus?.routeNumber]);
 
   const active3DBus = useMemo(
     () => (bus3DId ? busesSnapshot.find((b) => b.id === bus3DId) ?? null : null),
@@ -229,24 +331,19 @@ export default function App() {
 
   const stableCounts = useMemo(() => {
     if (totalIndexedVehicles <= 0 || !liveServiceKindCounts) return null;
-    let baselineIntercity = 0;
-    let baselineCity = 0;
-    let baselineScheduleEstimated = 0;
-    for (const b of busesSnapshot) {
-      if (b.id.startsWith('live-')) continue;
-      if (b.serviceKind === 'intercity') baselineIntercity++;
-      else baselineCity++;
-      if (b.dataSource === 'schedule_estimated') baselineScheduleEstimated++;
-    }
-    const baselineTotal = baselineIntercity + baselineCity;
     return {
-      all: totalIndexedVehicles + baselineTotal,
-      intercity: liveServiceKindCounts.intercity + baselineIntercity,
-      city: liveServiceKindCounts.city + baselineCity,
-      operatorGps: totalIndexedVehicles,
-      scheduleEstimated: baselineScheduleEstimated,
+      all: totalIndexedVehicles,
+      intercity: liveServiceKindCounts.intercity,
+      city: liveServiceKindCounts.city,
+      operatorGps: totalLiveGpsVehicles,
+      scheduleEstimated: totalScheduleEstimatedVehicles,
     };
-  }, [busesSnapshot, totalIndexedVehicles, liveServiceKindCounts]);
+  }, [
+    totalIndexedVehicles,
+    totalLiveGpsVehicles,
+    totalScheduleEstimatedVehicles,
+    liveServiceKindCounts,
+  ]);
 
   const handleModeChange = useCallback(
     (nextMode: ModeFilter) => {
@@ -277,7 +374,7 @@ export default function App() {
       }
       const bus = busesRef.current.find((b) => b.id === busId);
       if (bus) {
-        flyTo(bus.position.lat, bus.position.lng, bus.serviceKind === 'city' ? 12.25 : 8);
+        flyTo(bus.position.lat, bus.position.lng, bus.serviceKind === 'city' ? 12.25 : 8.5);
       }
     },
     [flyTo]
@@ -301,11 +398,11 @@ export default function App() {
       if (next) {
         setMarketOpen(false);
         if (!nearbyLocation) {
-          const eluru = DEMO_CITIES[0];
-          setSelectedCityId(eluru.id);
-          setNearbyLocation({ lat: eluru.lat, lng: eluru.lng });
-          setNearbyLabel(eluru.name);
-          flyTo(eluru.lat, eluru.lng, 8);
+          const defaultCity = DEMO_CITIES.find((c) => c.id === 'bengaluru') ?? DEMO_CITIES[0];
+          setSelectedCityId(defaultCity.id);
+          setNearbyLocation({ lat: defaultCity.lat, lng: defaultCity.lng });
+          setNearbyLabel(defaultCity.name);
+          flyTo(defaultCity.lat, defaultCity.lng, 8);
         } else {
           flyTo(nearbyLocation.lat, nearbyLocation.lng, 8);
         }
@@ -346,11 +443,11 @@ export default function App() {
       () => {
         setGeoLoading(false);
         setGeoError('Location permission declined. Showing selected city radar instead.');
-        const eluru = DEMO_CITIES[0];
-        setSelectedCityId(eluru.id);
-        setNearbyLocation({ lat: eluru.lat, lng: eluru.lng });
-        setNearbyLabel(eluru.name);
-        flyTo(eluru.lat, eluru.lng, 8);
+        const defaultCity = DEMO_CITIES.find((c) => c.id === 'bengaluru') ?? DEMO_CITIES[0];
+        setSelectedCityId(defaultCity.id);
+        setNearbyLocation({ lat: defaultCity.lat, lng: defaultCity.lng });
+        setNearbyLabel(defaultCity.name);
+        flyTo(defaultCity.lat, defaultCity.lng, 8);
       },
       { timeout: 6000 }
     );
@@ -365,7 +462,6 @@ export default function App() {
       setBusesSnapshot([...busesRef.current]);
       showFeedback(`Checked in to ${upgraded.serviceNumber} · Live status upgraded to Rider-Confirmed`);
 
-      // Share real crowdsourced check-in with backend server (includes GPS only if already granted/nearby)
       const payload: {
         busId: string;
         lat?: number;
@@ -512,32 +608,28 @@ export default function App() {
         return msg;
       }
 
-      const appliedLivery: Omit<SponsorLivery, 'appliedAt'> = serverSponsor
-        ? {
-            brandName: serverSponsor.brandName,
-            tagline: serverSponsor.tagline,
-            color: serverSponsor.color,
-            bidAmount: serverSponsor.bidAmount,
-            domain: serverSponsor.domain,
-            websiteUrl: serverSponsor.websiteUrl,
-            adVideoUrl: serverSponsor.adVideoUrl,
-            bidCount: serverSponsor.bidCount,
-            previousBrand: serverSponsor.previousBrand,
-            ...(serverSponsor.paymentId ? { paymentId: serverSponsor.paymentId } : {}),
-          }
-        : livery;
+      const appliedLivery: Omit<SponsorLivery, 'appliedAt'> = {
+        brandName: serverSponsor.brandName,
+        tagline: serverSponsor.tagline,
+        color: serverSponsor.color,
+        bidAmount: serverSponsor.bidAmount,
+        domain: serverSponsor.domain,
+        websiteUrl: serverSponsor.websiteUrl,
+        adVideoUrl: serverSponsor.adVideoUrl,
+        bidCount: serverSponsor.bidCount,
+        previousBrand: serverSponsor.previousBrand,
+        ...(serverSponsor.paymentId ? { paymentId: serverSponsor.paymentId } : {}),
+      };
 
       for (let i = 0; i < busesRef.current.length; i++) {
         const b = busesRef.current[i];
         if (targetBusIds.includes(b.id)) {
           busesRef.current[i] = applySponsorLivery(b, appliedLivery);
-          if (serverSponsor) {
-            busesRef.current[i] = {
-              ...busesRef.current[i],
-              sponsor: serverSponsor,
-              liveryUpdatedAt: serverSponsor.appliedAt,
-            };
-          }
+          busesRef.current[i] = {
+            ...busesRef.current[i],
+            sponsor: serverSponsor,
+            liveryUpdatedAt: serverSponsor.appliedAt,
+          };
         }
       }
       setBusesSnapshot([...busesRef.current]);
@@ -558,7 +650,7 @@ export default function App() {
       }
       return true;
     },
-    [paymentsEnabled, showFeedback, syncAdMarket, syncLiveFeeds]
+    [showFeedback, syncAdMarket, syncLiveFeeds]
   );
 
   const handleOpen3DView = useCallback(
@@ -583,7 +675,6 @@ export default function App() {
     [selectedBusId, visibleBuses]
   );
 
-  // Close drawer/popovers with Escape (yields to Bus3DView when 3D view is open)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !bus3DId) {
@@ -600,7 +691,8 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectedBusId, nearbyOpen, marketOpen, bus3DId, feedPanelOpen]);
 
-  const connectedGtfsCount = feedStatuses.filter((f) => f.id !== 'crowdsourced' && f.connected).length;
+  const connectedLiveCount = feedStatuses.filter((f) => f.tier === 'live_gps' && f.connected).length;
+  const connectedScheduleCount = feedStatuses.filter((f) => f.tier === 'schedule_estimated' && f.connected).length;
 
   return (
     <main className="relative w-full h-screen overflow-hidden bg-[#070B12]">
@@ -608,6 +700,7 @@ export default function App() {
         busesRef={busesRef}
         busesSnapshot={busesSnapshot}
         selectedBusId={selectedBusId}
+        selectedRouteShape={selectedRouteShape}
         modeFilter={modeFilter}
         filterSource={filterSource}
         searchQuery={searchQuery}
@@ -645,6 +738,17 @@ export default function App() {
         onToggleMarket={handleToggleMarket}
         onOpen3DView={() => handleOpen3DView()}
       />
+
+      {/* Initial real-feed loading pill (only while fetching first real GTFS snapshot) */}
+      {initialLoading && busesSnapshot.length === 0 && (
+        <div
+          role="status"
+          className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[480] glass-panel rounded-xl px-4 py-2.5 text-xs font-medium text-sky-100 border border-sky-400/35 flex items-center gap-2"
+        >
+          <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" aria-hidden="true" />
+          <span>Loading live GTFS-RT &amp; India_GTFS schedules…</span>
+        </div>
+      )}
 
       {/* Transient feedback banner (appears only after user action) */}
       {feedbackMessage && (
@@ -735,23 +839,25 @@ export default function App() {
         </div>
       )}
 
-      {/* Honest Live Feed Status Footer & Popover */}
-      <footer className="pointer-events-none fixed bottom-2 left-3 z-[450] max-w-[calc(100vw-24px)]">
+      {/* Honest Two-Tier Live & GTFS Schedule Feed Footer & Popover */}
+      <footer className="pointer-events-none fixed bottom-7 sm:bottom-2 left-2.5 sm:left-3 z-[450] max-w-[calc(100vw-88px)] sm:max-w-[calc(100vw-24px)]">
         {feedPanelOpen && (
           <div
             role="dialog"
             aria-label="Live data feeds status"
-            className="pointer-events-auto mb-2 w-[310px] sm:w-[356px] max-h-[68vh] flex flex-col glass-panel rounded-xl p-3.5 border border-slate-700/80 text-xs text-slate-200 shadow-2xl"
+            className="pointer-events-auto mb-2 w-[310px] sm:w-[372px] max-h-[68vh] flex flex-col glass-panel rounded-xl p-3.5 border border-slate-700/80 text-xs text-slate-200 shadow-2xl"
           >
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800 shrink-0">
               <div>
                 <div className="flex items-center gap-1.5 font-semibold text-slate-50">
                   <Radio className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                  <span>Live Data Sources</span>
+                  <span>India_GTFS &amp; Live Feeds</span>
                 </div>
                 {totalIndexedVehicles > 0 && (
                   <div className="text-[10px] text-emerald-300/90 font-mono-num mt-0.5">
-                    {totalIndexedVehicles.toLocaleString('en-IN')} live buses indexed · {totalMovingVehicles.toLocaleString('en-IN')} moving
+                    {totalLiveGpsVehicles.toLocaleString('en-IN')} Live GPS ·{' '}
+                    {totalScheduleEstimatedVehicles.toLocaleString('en-IN')} Schedule-Est. ·{' '}
+                    {totalMovingVehicles.toLocaleString('en-IN')} moving
                   </div>
                 )}
               </div>
@@ -766,39 +872,44 @@ export default function App() {
             </div>
 
             <div className="mt-2.5 space-y-1.5 overflow-y-auto radar-scroll pr-1">
-              {feedStatuses.map((f) => (
-                <div
-                  key={f.id}
-                  className="flex items-center justify-between gap-2 bg-slate-900/60 border border-slate-800/80 rounded-lg px-2.5 py-1.5"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium text-slate-100 truncate">{f.label}</div>
-                    <div className="text-[10px] text-slate-400">
-                      {f.connected
-                        ? `${f.vehicleCount.toLocaleString('en-IN')} live${f.movingCount && f.movingCount > 0 ? ` (${f.movingCount.toLocaleString('en-IN')} moving)` : ''} · ${f.region}`
-                        : f.configured
-                          ? f.error || 'Connecting…'
-                          : 'Standby'}
-                    </div>
-                  </div>
-                  <span
-                    className={`shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                      f.connected
-                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-400/30'
-                        : 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
-                    }`}
+              {feedStatuses.map((f) => {
+                const isSchedule = f.tier === 'schedule_estimated';
+                return (
+                  <div
+                    key={f.id}
+                    className="flex items-center justify-between gap-2 bg-slate-900/60 border border-slate-800/80 rounded-lg px-2.5 py-1.5"
                   >
-                    {f.connected ? 'Live' : 'Standby'}
-                  </span>
-                </div>
-              ))}
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-100 truncate">{f.label}</div>
+                      <div className="text-[10px] text-slate-400">
+                        {f.connected
+                          ? `${f.vehicleCount.toLocaleString('en-IN')} active${f.movingCount && f.movingCount > 0 ? ` (${f.movingCount.toLocaleString('en-IN')} moving)` : ''} · ${f.region}`
+                          : f.configured
+                            ? f.error || 'Connecting…'
+                            : 'Standby'}
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                        !f.connected
+                          ? 'bg-slate-800/80 text-slate-400 border-slate-700'
+                          : isSchedule
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-400/30'
+                            : 'bg-emerald-500/15 text-emerald-300 border-emerald-400/30'
+                      }`}
+                    >
+                      {!f.connected ? 'Standby' : isSchedule ? 'Schedule-Est.' : 'Live GPS'}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
 
             <p className="mt-2.5 text-[10px] leading-relaxed text-slate-400 shrink-0">
-              Live GTFS-RT feeds stream via <span className="text-slate-300">maps.reclaim.city</span>{' '}
-              every 25s (no API key needed). Zoom into any covered city to load buses in view, or
-              search plates like <span className="font-mono-num text-slate-300">AP40Z</span> /{' '}
-              <span className="font-mono-num text-slate-300">KA57F</span>.
+              Tier 1 streams real GTFS-RT GPS via <span className="text-slate-300">maps.reclaim.city</span>.
+              Tier 2 computes IST positions from real{' '}
+              <span className="text-slate-300">India_GTFS</span> timetables &amp; road shapes
+              {catalogCount > 0 ? ` (${catalogCount} feeds in catalog, ${scheduleFeedCount} active)` : ''}.
             </p>
           </div>
         )}
@@ -807,20 +918,20 @@ export default function App() {
           type="button"
           onClick={() => setFeedPanelOpen((v) => !v)}
           aria-expanded={feedPanelOpen}
-          className="pointer-events-auto inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#070B12]/85 hover:bg-slate-900 border border-slate-800/90 text-[11px] text-slate-300 backdrop-blur-sm transition-colors"
+          className="pointer-events-auto inline-flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 rounded-md bg-[#070B12]/88 hover:bg-slate-900 border border-slate-800/90 text-[10px] sm:text-[11px] text-slate-300 backdrop-blur-sm transition-colors max-w-full"
         >
           <Radio
             className={`w-3 h-3 shrink-0 ${
-              connectedGtfsCount > 0 || liveCounts.riderConfirmed > 0
+              connectedLiveCount > 0 || connectedScheduleCount > 0
                 ? 'text-emerald-400'
                 : 'text-amber-400'
             }`}
             aria-hidden="true"
           />
-          <span className="font-mono-num">
-            {connectedGtfsCount > 0 && totalIndexedVehicles > 0
-              ? `${connectedGtfsCount} Live Feeds · ${totalIndexedVehicles.toLocaleString('en-IN')} Buses · ${totalMovingVehicles.toLocaleString('en-IN')} moving`
-              : `${liveCounts.operatorGps} GPS · ${liveCounts.riderConfirmed} Rider · ${liveCounts.scheduleEst} Timetable`}
+          <span className="font-mono-num truncate">
+            {totalIndexedVehicles > 0
+              ? `${connectedLiveCount} Live · ${connectedScheduleCount} GTFS · ${totalIndexedVehicles.toLocaleString('en-IN')} Buses`
+              : `${liveCounts.operatorGps} Live GPS · ${liveCounts.riderConfirmed} Rider · ${liveCounts.scheduleEst} Schedule-Est.`}
           </span>
         </button>
       </footer>
